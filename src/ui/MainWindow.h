@@ -388,11 +388,16 @@ private:
     QDoubleSpinBox *shapeLineWidthField_ = nullptr;
     // The Shape bar's Fill and Stroke swatches and the inside stroke's width (mac 3adce92).
     QToolButton *shapeFillSwatch_ = nullptr, *shapeStrokeSwatch_ = nullptr;
+    QLabel *textColorLabel_ = nullptr;
+    QToolButton *textColorSwatch_ = nullptr;
+    QPushButton *textEditButton_ = nullptr, *textCancelButton_ = nullptr, *textDoneButton_ = nullptr;
     QLabel *shapeFillLabel_ = nullptr, *shapeStrokeLabel_ = nullptr;
     QDoubleSpinBox *shapeStrokeWidthField_ = nullptr;
     ScrubLabel *shapeStrokeWidthLabel_ = nullptr;
     // Shows the selected shape's (or line's) values on the Shape bar, or the next shape's, and which controls apply.
     void updateShapeBar();
+    // The Type bar's color swatch and its Edit Text / Cancel / Done buttons (mac TypeControls).
+    void updateTypeBar();
     // A swatch's color picker: the selected shape follows it while open, one edit on OK, nothing on Cancel.
     void pickShapeColor(bool fill);
     // The layer the Shape tool last took its kind from, so it adopts a selected shape's kind only as the selection moves.

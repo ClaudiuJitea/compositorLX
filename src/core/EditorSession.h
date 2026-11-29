@@ -458,6 +458,9 @@ public:
     [[nodiscard]] QRectF selectedLayersBounds() const;
     bool transformSelectedLayers(const QRectF &bounds, double rotationDegrees = 0);
     bool distortSelectedLayers(const std::array<QPointF, 4> &corners, bool maskOnly = false);
+    // The distortion distortSelectedLayers would make, written into target (a copy of the document) instead: for the
+    // canvas to show it live while the corners are dragged. Returns how many layers changed (0: not a usable shape).
+    int distortLayersInto(Document &target, const std::array<QPointF, 4> &corners, bool maskOnly = false) const;
     void addBlankLayer();
     void addGroup();
     [[nodiscard]] bool canSaveAdjustment(const QString &kind) const;

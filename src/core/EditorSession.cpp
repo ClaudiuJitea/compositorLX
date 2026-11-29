@@ -4124,16 +4124,47 @@ static std::optional<WarpedRaster> warpRaster(const QImage &source, const LayerT
 
 bool EditorSession::distortSelectedLayers(const std::array<QPointF, 4> &corners, bool maskOnly)
 {
-    if (!document_ || !usableDistortion(corners)) return false;
-    Layer *active = activeLayer();
-    if (!active || (maskOnly && (active->group || active->mask.isNull()))) return false;
+    if (!document_) return false;
+    Document next = *document_;
+    const int changed = distortLayersInto(next, corners, maskOnly);
+    if (changed == 0) return false;
+    beginEdit(maskOnly ? QStringLiteral("Distort Layer Mask") : changed > 1 ? QStringLiteral("Distort Layers") : QStringLiteral("Distort"));
+    document_->layers = std::move(next.layers);
+    endEdit(); return true;
+}
+
+// What a layer is warped from. Its pixels, except for text, which is drawn again with as many more pixels across as the
+// shape enlarges it most (up to 4x), so the letters stay sharp where they are stretched instead of being enlarged pixels.
+static QImage distortionSource(const Layer &layer, const std::array<QPointF, 4> &corners)
+{
+    if (!layer.text || layer.image.isNull()) return layer.image;
+    const QSizeF pixels = layer.image.size();
+    // Each side of the shape against the matching side of the layer's pixels: across for top and bottom, down for the sides.
+    double enlarge = 1.0;
+    for (int i = 0; i < 4; ++i) {
+        const double length = QLineF(corners[size_t(i)], corners[size_t((i + 1) % 4)]).length();
+        enlarge = std::max(enlarge, length / (i % 2 == 0 ? pixels.width() : pixels.height()));
+    }
+    const double scale = std::min(4.0, std::ceil(enlarge * 4.0) / 4.0);
+    if (scale <= 1.0) return layer.image;
+    // Only when the text draws to the pixels the layer holds (anything else means they were changed some other way).
+    if (renderStyledText(*layer.text).size() != layer.image.size()) return layer.image;
+    const QImage sharp = renderStyledText(*layer.text, scale);
+    return sharp.isNull() ? layer.image : sharp;
+}
+
+int EditorSession::distortLayersInto(Document &target, const std::array<QPointF, 4> &corners, bool maskOnly) const
+{
+    if (!document_ || !usableDistortion(corners) || target.layers.size() != document_->layers.size()) return 0;
+    const Layer *active = activeLayer();
+    if (!active || (maskOnly && (active->group || active->mask.isNull()))) return 0;
     QSet<QUuid> ids;
     if (maskOnly) ids.insert(active->id);
     else {
         ids = selectedTransformLayerIds();
         if (ids.isEmpty() && !active->group) ids.insert(active->id);
     }
-    if (ids.isEmpty()) return false;
+    if (ids.isEmpty()) return 0;
     // One layer (or one mask) is warped from its own corners, which the shape the person dragged started as; several
     // layers, or a folder, from the upright box around them, each point carried as the box's is.
     const bool single = maskOnly || (ids.size() == 1 && !active->group);
@@ -4144,7 +4175,7 @@ bool EditorSession::distortSelectedLayers(const std::array<QPointF, 4> &corners,
         sourceCorners = {box.topLeft(), box.topRight(), box.bottomRight(), box.bottomLeft()};
     }
     const QRectF groupBounds = QPolygonF{sourceCorners[0], sourceCorners[1], sourceCorners[2], sourceCorners[3]}.boundingRect();
-    if (groupBounds.width() <= 0 || groupBounds.height() <= 0) return false;
+    if (groupBounds.width() <= 0 || groupBounds.height() <= 0) return 0;
     QTransform quadMap;
     const bool perspective = QTransform::quadToQuad(QPolygonF{sourceCorners[0], sourceCorners[1], sourceCorners[2], sourceCorners[3]},
                                                     QPolygonF{corners[0], corners[1], corners[2], corners[3]}, quadMap)
@@ -4169,36 +4200,35 @@ bool EditorSession::distortSelectedLayers(const std::array<QPointF, 4> &corners,
             const auto oldCorners = layerCorners(old);
             std::array<QPointF, 4> moved; for (int i = 0; i < 4; ++i) moved[size_t(i)] = single ? corners[size_t(i)] : groupWarp(oldCorners[size_t(i)]);
             int background = 0; if (!layer.mask.isNull()) { int total = 0, count = 0; for (int x = 0; x < layer.mask.width(); ++x) { total += qGray(layer.mask.pixel(x, 0)); total += qGray(layer.mask.pixel(x, layer.mask.height() - 1)); count += 2; } background = count && total * 2 >= count * 255 ? 255 : 0; }
-            const auto warped = warpRaster(layer.mask, old, moved, true, background); if (!warped) return false;
+            const auto warped = warpRaster(layer.mask, old, moved, true, background); if (!warped) return 0;
             results.push_back({index, {}, {}, warped->image, warped->placement, true});
             continue;
         }
         if (layer.image.isNull()) continue;
         const auto oldCorners = layerCorners(layer.transform);
         std::array<QPointF, 4> moved; for (int i = 0; i < 4; ++i) moved[size_t(i)] = single ? corners[size_t(i)] : groupWarp(oldCorners[size_t(i)]);
-        const auto warped = warpRaster(layer.image, layer.transform, moved, false); if (!warped) return false;
+        const auto warped = warpRaster(distortionSource(layer, moved), layer.transform, moved, false); if (!warped) return 0;
         QImage newMask = layer.mask; std::optional<LayerTransform> newMaskPlacement = layer.maskPlacement;
         if (!layer.mask.isNull() && layer.maskLinked) {
             if (!layer.maskPlacement && layer.mask.size() == QSize(1, 1)) {
                 // A uniform 1 x 1 mask already covers any shape.
             } else if (!layer.maskPlacement) {
                 const auto warpedMask = warpRaster(layer.mask, layer.transform, moved, true, 0, warped->crop);
-                if (!warpedMask) return false;
+                if (!warpedMask) return 0;
                 newMask = warpedMask->image; newMaskPlacement.reset();
             } else {
                 const auto maskCorners = layerCorners(*layer.maskPlacement); std::array<QPointF, 4> movedMask;
                 for (int i = 0; i < 4; ++i) movedMask[size_t(i)] = groupWarp(maskCorners[size_t(i)]);
                 const auto warpedMask = warpRaster(layer.mask, *layer.maskPlacement, movedMask, true, 255);
-                if (!warpedMask) return false;
+                if (!warpedMask) return 0;
                 newMask = warpedMask->image; newMaskPlacement = warpedMask->placement;
             }
         } else if (!layer.mask.isNull() && !layer.maskPlacement) newMaskPlacement = layer.transform;
         results.push_back({index, warped->image, warped->placement, newMask, newMaskPlacement, false});
     }
-    if (results.isEmpty()) return false;
-    beginEdit(maskOnly ? QStringLiteral("Distort Layer Mask") : results.size() > 1 ? QStringLiteral("Distort Layers") : QStringLiteral("Distort"));
+    if (results.isEmpty()) return 0;
     for (const Result &result : results) {
-        Layer &layer = document_->layers[result.index];
+        Layer &layer = target.layers[result.index];
         if (result.maskOnly) { layer.mask = result.mask; layer.maskPlacement = result.maskPlacement; }
         else {
             layer.image = result.image; layer.transform = result.transform; layer.mask = result.mask; layer.maskPlacement = result.maskPlacement; rasterizeLayer(layer);
@@ -4206,7 +4236,7 @@ bool EditorSession::distortSelectedLayers(const std::array<QPointF, 4> &corners,
             layer.movie.reset();
         }
     }
-    endEdit(); return true;
+    return int(results.size());
 }
 
 static QImage rasterizedScaled(const QImage &source, const LayerTransform &transform, double sx, double sy,

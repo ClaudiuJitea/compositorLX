@@ -151,6 +151,14 @@ public:
     {
         fallbackColor = QColor::fromRgbF(style.red, style.green, style.blue);
         fallbackFace = style.fontName;
+        // A letter without a color of its own (one typed into an empty box) is drawn in the palette's text color, which
+        // is the app theme's (near white in the dark theme); the layer draws it in the text's color, so show that.
+        for (QWidget *surface : {static_cast<QWidget *>(this), viewport()}) {
+            QPalette letters = surface->palette();
+            for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive, QPalette::Disabled})
+                letters.setColor(group, QPalette::Text, fallbackColor);
+            surface->setPalette(letters);
+        }
         setPlainText(style.content);
         QTextCursor all(document()); all.select(QTextCursor::Document);
         all.mergeCharFormat(textRunFormat(fallbackColor, fallbackFace));

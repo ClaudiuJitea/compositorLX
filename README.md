@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.7.6.2-blue"></a>
+  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.7.6.3-blue"></a>
   <img alt="License" src="https://img.shields.io/badge/license-MIT-5b8def">
   <img alt="Qt" src="https://img.shields.io/badge/Qt-6.5+-41CD52">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86__64-orange">
@@ -21,6 +21,13 @@
 </p>
 
 ## What's new
+
+**0.7.6.3: live distort and easier text.**
+- Distort shows the result live while you drag a corner.
+- Distorted text stays sharp, even when stretched larger.
+- Ctrl on a transform handle distorts instead of selecting the layer below.
+- A Color swatch and an Edit Text button on the Type bar; the color picker recolors text while you type it.
+- Letters show their final color while you type.
 
 **0.7.6.2: smooth painting on large pictures.**
 - Brush, Eraser, Clone Stamp, Healing, Blur, Smudge and Liquify no longer stutter: each dab takes under a millisecond.
@@ -62,11 +69,11 @@ Download the [AppImage or Debian package](https://github.com/ClaudiuJitea/compos
 
 ```sh
 # AppImage: everything bundled
-chmod +x CompositorLX-0.7.6.2-x86_64.AppImage
-./CompositorLX-0.7.6.2-x86_64.AppImage
+chmod +x CompositorLX-0.7.6.3-x86_64.AppImage
+./CompositorLX-0.7.6.3-x86_64.AppImage
 
 # Debian / Ubuntu: use apt, which installs the libraries it needs (dpkg -i doesn't)
-sudo apt install ./compositorlx_0.7.6.2_amd64.deb
+sudo apt install ./compositorlx_0.7.6.3_amd64.deb
 ```
 
 A Vulkan driver is optional; without one the CPU renders everything. Verify downloads with `sha256sum --check SHA256SUMS`.
@@ -88,6 +95,7 @@ The first configure downloads a checksum-pinned ONNX Runtime and the U²-Net mod
 
 ## Version history
 
+- **0.7.6.3**: live distort, sharp distorted text, Type bar color swatch and Edit Text.
 - **0.7.6.2**: smooth painting on large pictures, working tool shortcuts, a new eyedropper.
 - **0.7.6.1**: UI polish: slim sliders, flat controls, smaller menus, dialogs sized to their titles.
 - **0.7.6**: macOS 1.7.6 sync. Movie layers, softer brushes, compact GIF timeline ([details](docs/UPSTREAM_SYNC_1.7.6.md)).

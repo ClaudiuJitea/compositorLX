@@ -4,10 +4,14 @@
 #include "io/ProjectReader.h"
 #include "io/ProjectWriter.h"
 #include "rendering/TextLayout.h"
+#include "ui/ColorPickerDialog.h"
+#include "ui/CanvasWidget.h"
 #include "ui/InlineTextEditor.h"
 #include "ui/MainWindow.h"
 
 #include <QDir>
+#include <QPushButton>
+#include <QToolButton>
 #include <QMenu>
 #include <QMenuBar>
 #include <QTemporaryDir>
@@ -63,6 +67,9 @@ private slots:
     void flatUpdateKeepsRunsUnlessBaseChanged();
     void packageRoundTripAfterEditing();
     void filtersWaitForTextEditing();
+    void colorPickerColorsTextBeingEdited();
+    void typedLettersShowInTheTextsColor();
+    void typeBarColorSwatchAndEditTextButton();
 };
 
 void TestTextEditing::setColorSemantics()
@@ -370,6 +377,115 @@ void TestTextEditing::filtersWaitForTextEditing()
     window.inlineTextEditor()->finish(false);
     QVERIFY(window.inlineTextEditor() == nullptr);
     QVERIFY(invert->isEnabled() && blur->isEnabled());
+}
+
+// The foreground swatch's picker borrows the Eyedropper to sample the canvas; that must not end the text editing it is
+// meant to color, and it starts from the letters' own color.
+void TestTextEditing::colorPickerColorsTextBeingEdited()
+{
+    MainWindow window;
+    window.session().createDocument(400, 300);
+    window.syncDocumentViews();
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.session().setForegroundColor(Qt::blue);
+    window.canvas()->setTool(CanvasWidget::Tool::Text);   // as a double-click on the text does
+    Q_EMIT window.canvas()->textBoxRequested(QRectF(20, 20, 200, 80), true);
+    InlineTextEditor *editor = window.inlineTextEditor();
+    QVERIFY(editor != nullptr);
+    QTest::keyClicks(editor, QStringLiteral("abc"));
+    editor->selectAll();
+    const QColor letters = editor->colorAtSelection();
+    window.openColorPicker(false);
+    QCoreApplication::processEvents();
+    auto *picker = window.findChild<ColorPickerDialog *>(QStringLiteral("paletteColorPicker"));
+    QVERIFY(picker != nullptr);
+    QCOMPARE(window.canvas()->tool(), CanvasWidget::Tool::Eyedropper);
+    QCOMPARE(window.inlineTextEditor(), editor);
+    QCOMPARE(picker->currentColor(), letters);
+    picker->setCurrentColor(QColor(255, 0, 0));
+    picker->accept();
+    QCoreApplication::processEvents();
+    QCOMPARE(window.inlineTextEditor(), editor);
+    QCOMPARE(window.canvas()->tool(), CanvasWidget::Tool::Text);
+    QCOMPARE(editor->colorAtSelection(), QColor(255, 0, 0));
+    editor->finish(false);
+}
+
+// Letters typed into a new box have no color of their own; they show in the text's color (as the finished layer draws
+// them), not in the app theme's text color.
+void TestTextEditing::typedLettersShowInTheTextsColor()
+{
+    MainWindow window;
+    window.session().createDocument(400, 300);
+    window.syncDocumentViews();
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.session().setForegroundColor(QColor(200, 0, 0));
+    window.canvas()->setTool(CanvasWidget::Tool::Text);
+    Q_EMIT window.canvas()->textBoxRequested(QRectF(20, 20, 300, 120), false);
+    InlineTextEditor *editor = window.inlineTextEditor();
+    QVERIFY(editor != nullptr);
+    QTest::keyClicks(editor, QStringLiteral("hello"));
+    QCOMPARE(editor->fallbackColor, QColor(200, 0, 0));
+    for (const QPalette::ColorGroup group : {QPalette::Active, QPalette::Inactive}) {
+        QCOMPARE(editor->palette().color(group, QPalette::Text), QColor(200, 0, 0));
+        QCOMPARE(editor->viewport()->palette().color(group, QPalette::Text), QColor(200, 0, 0));
+    }
+    editor->finish(false);
+}
+
+// The Type bar has the text's color swatch, and Edit Text in place of Cancel and Done while nothing is being edited
+// (mac TypeControls): Edit Text opens the selected text layer, and the swatch colors the text being edited.
+void TestTextEditing::typeBarColorSwatchAndEditTextButton()
+{
+    MainWindow window; window.resize(1000, 700);
+    window.session().createDocument(400, 300);
+    QImage pixels(400, 300, QImage::Format_RGBA8888_Premultiplied); pixels.fill(Qt::white);
+    window.session().insertImage(pixels, QStringLiteral("Pixels"));
+    window.syncDocumentViews();
+    window.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&window));
+    window.canvas()->setTool(CanvasWidget::Tool::Text);
+    QCoreApplication::processEvents();
+    auto *swatch = window.findChild<QToolButton *>(QStringLiteral("textColor"));
+    auto *edit = window.findChild<QPushButton *>(QStringLiteral("textEdit"));
+    auto *done = window.findChild<QPushButton *>(QStringLiteral("textDone"));
+    auto *cancel = window.findChild<QPushButton *>(QStringLiteral("textCancel"));
+    QVERIFY(swatch && edit && done && cancel);
+    QVERIFY(swatch->isVisible());
+    QVERIFY(edit->isVisible() && !done->isVisible() && !cancel->isVisible());
+    QVERIFY(!edit->isEnabled());   // a pixel layer is selected
+    // Type some text: Cancel and Done while it is edited, then Edit Text for the new text layer.
+    Q_EMIT window.canvas()->textBoxRequested(QRectF(20, 20, 200, 80), false);
+    QVERIFY(window.inlineTextEditor());
+    QVERIFY(!edit->isVisible() && done->isVisible() && cancel->isVisible());
+    QTest::keyClicks(window.inlineTextEditor(), QStringLiteral("abc"));
+    done->click();
+    QCoreApplication::processEvents();
+    QVERIFY(!window.inlineTextEditor());
+    QVERIFY(window.session().activeLayer()->text.has_value());
+    QVERIFY(edit->isVisible() && edit->isEnabled() && !done->isVisible());
+    edit->click();
+    InlineTextEditor *editor = window.inlineTextEditor();
+    QVERIFY(editor);
+    QCOMPARE(editor->toPlainText(), QStringLiteral("abc"));
+    // The swatch opens the picker on the text, which colors it.
+    editor->selectAll();
+    swatch->click();
+    QCoreApplication::processEvents();
+    auto *picker = window.findChild<ColorPickerDialog *>(QStringLiteral("paletteColorPicker"));
+    QVERIFY(picker);
+    QCOMPARE(picker->windowTitle(), QStringLiteral("Color Picker (Text Color)"));
+    picker->setCurrentColor(QColor(0, 0, 255));
+    picker->accept();
+    QCoreApplication::processEvents();
+    QCOMPARE(editor->colorAtSelection(), QColor(0, 0, 255));
+    QCOMPARE(swatch->property("shownColor").value<QColor>(), QColor(0, 0, 255));
+    done->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(window.session().activeLayer()->text->red, 0.0);
+    QCOMPARE(window.session().activeLayer()->text->blue, 1.0);
 }
 
 QTEST_MAIN(TestTextEditing)

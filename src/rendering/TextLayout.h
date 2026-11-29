@@ -166,14 +166,17 @@ inline QSize pointTextBoxSize(QTextDocument &document, double fontSize, double l
 
 // Draws the formatted document into a transparent image of `size`, text padded by kTextPadding. Lines that do not fit the
 // box's height are not drawn, as a text container drops them.
-inline QImage drawTextBox(QTextDocument &document, const QSize &size, double lineHeight)
+// `scale` draws the same letters `scale` times as many pixels across (for a distortion that enlarges them).
+inline QImage drawTextBox(QTextDocument &document, const QSize &size, double lineHeight, double scale = 1.0)
 {
-    if (size.width() < 1 || size.height() < 1 || size.width() > 30000 || size.height() > 30000
-        || qint64(size.width()) * size.height() > DocumentLimits::maxSurfacePixels) return {};
+    const QSize pixels = scale == 1.0 ? size : QSize(int(std::ceil(size.width() * scale)), int(std::ceil(size.height() * scale)));
+    if (size.width() < 1 || size.height() < 1 || pixels.width() > 30000 || pixels.height() > 30000
+        || qint64(pixels.width()) * pixels.height() > DocumentLimits::maxSurfacePixels) return {};
     document.setTextWidth(std::max(1.0, size.width() - 2 * kTextPadding));
     const double shift = baselineShift(document, lineHeight);
-    QImage image(size, QImage::Format_RGBA8888_Premultiplied); image.fill(Qt::transparent);
+    QImage image(pixels, QImage::Format_RGBA8888_Premultiplied); image.fill(Qt::transparent);
     QPainter painter(&image);
+    if (scale != 1.0) { painter.setRenderHint(QPainter::Antialiasing); painter.setRenderHint(QPainter::TextAntialiasing); painter.scale(scale, scale); }
     painter.translate(kTextPadding, kTextPadding + shift);
     const double room = std::max(0.0, size.height() - 2 * kTextPadding);
     const int lines = std::max(1, int(std::floor(room / std::max(1.0, lineHeight) + 1e-6)));
@@ -226,11 +229,11 @@ inline void prepareStyledDocument(QTextDocument &document, const TextStyle &styl
 
 // The layer raster for a style (macOS EditorSession.textImage): transparent, letters in their own colors and faces,
 // padded by kTextPadding, sized by its box or by what it measures.
-[[nodiscard]] inline QImage renderStyledText(const TextStyle &style)
+[[nodiscard]] inline QImage renderStyledText(const TextStyle &style, double scale = 1.0)
 {
     QTextDocument document;
     prepareStyledDocument(document, style, style.boxSize.has_value());
-    return drawTextBox(document, styledTextBoxSize(style), textLineHeight(style));
+    return drawTextBox(document, styledTextBoxSize(style), textLineHeight(style), scale);
 }
 
 // Renders a style with each letter in its own color and face. `font` carries size, weight and slant (its family

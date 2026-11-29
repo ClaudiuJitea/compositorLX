@@ -1440,6 +1440,14 @@ MainWindow::MainWindow(QWidget *parent)
     textAlignment->setVisible(false);
     auto *textCancel = new QPushButton(tr("Cancel"), transformBar); textCancel->setObjectName(QStringLiteral("textCancel")); textCancel->setVisible(false);
     auto *textDone = new QPushButton(tr("Done"), transformBar); textDone->setObjectName(QStringLiteral("textDone")); textDone->setVisible(false);
+    // Color: the text being edited (its selected letters, or all of it), else the color new text starts in (mac TypeControls).
+    textColorLabel_ = new QLabel(tr("Color"), transformBar); textColorLabel_->setObjectName(QStringLiteral("textColorLabel")); textColorLabel_->setVisible(false);
+    textColorSwatch_ = swatchButton("textColor"); textColorSwatch_->setToolTip(tr("Text color"));
+    textColorSwatch_->setAccessibleName(tr("Text color"));
+    // Edit Text opens the selected text layer for editing, in place of Cancel and Done while nothing is being edited.
+    textEditButton_ = new QPushButton(tr("Edit Text"), transformBar); textEditButton_->setObjectName(QStringLiteral("textEdit")); textEditButton_->setVisible(false);
+    textEditButton_->setToolTip(tr("Edit the selected text layer"));
+    textCancelButton_ = textCancel; textDoneButton_ = textDone;
     brushMode->setObjectName(QStringLiteral("brushMode")); shapeKind->setObjectName(QStringLiteral("shapeKind"));
     auto *gradientShape = new SegmentedControl({tr("Linear"), tr("Radial")}, transformBar); gradientShape->setVisible(false);
     auto *gradientStyle = new SegmentedControl(transformBar);
@@ -1620,7 +1628,7 @@ MainWindow::MainWindow(QWidget *parent)
     maskPaint->setToolTip(tr("What the brush paints on a layer mask (X swaps)"));
     connect(maskPaint, &SegmentedControl::currentIndexChanged, this, [this](int index) { session_.setMaskPaintWhite(index == 1); refreshPaletteSwatches(); });
     transformLayout->addGroup({maskPaint});
-    transformLayout->addGroup({textFont, textSizeLabel_, textSizeField_, textTrackingLabel_, textTrackingField_, textLeadingLabel_, textLeadingField_});
+    transformLayout->addGroup({textFont, textSizeLabel_, textSizeField_, textColorLabel_, textColorSwatch_, textTrackingLabel_, textTrackingField_, textLeadingLabel_, textLeadingField_});
     textFont->setFixedWidth(210); textSize->setFixedWidth(70); textTracking->setFixedWidth(70); textLeading->setFixedWidth(70);
     transformLayout->addGroup({textStyleGroup});
     transformLayout->addGroup({textAlignment});
@@ -1637,7 +1645,7 @@ MainWindow::MainWindow(QWidget *parent)
     transformLayout->addGroup({wandSampleSize});
     transformLayout->addGroup({wandSample});
     transformLayout->addGroup({selectionAmountLabel_, selectionAmountField_, selectionModifyGroup});
-    transformLayout->addGroup({textCancel, textDone, transformCancel_, transformApply_});
+    transformLayout->addGroup({textEditButton_, textCancel, textDone, transformCancel_, transformApply_});
     textDone->setProperty("primary", true);
     textDone->setToolTip(tr("Commit text (Ctrl+Enter)")); textCancel->setToolTip(tr("Discard text edits (Esc)"));
     textDone->setEnabled(false); textCancel->setEnabled(false);
@@ -1801,6 +1809,15 @@ MainWindow::MainWindow(QWidget *parent)
     connect(shapeLineWidth, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this, shapeEdited](double v) { shapeEdited(session_.setDisplayedLineWidth(v)); });
     connect(shapeStrokeWidthField_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this, shapeEdited](double v) { shapeEdited(session_.setDisplayedStrokeWidth(v)); });
     connect(shapeFillSwatch_, &QToolButton::clicked, this, [this] { pickShapeColor(true); });
+    connect(textColorSwatch_, &QToolButton::clicked, this, [this] {
+        const bool text = canvas_->tool() == CanvasWidget::Tool::Text;   // the picker borrows the Eyedropper
+        openColorPicker(false);
+        if (colorPicker_ && text) colorPicker_->setWindowTitle(tr("Color Picker (Text Color)"));
+    });
+    connect(textEditButton_, &QPushButton::clicked, this, [this] {
+        const Layer *layer = session_.activeLayer();
+        if (layer && layer->text && !layer->image.isNull() && !inlineTextEditor()) Q_EMIT canvas_->textLayerEditRequested(layer->id);
+    });
     connect(shapeStrokeSwatch_, &QToolButton::clicked, this, [this] { pickShapeColor(false); });
     connect(brushSizeField_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double value) { brushDiameter_ = value; canvas_->setBrushDiameter(value); });
     connect(canvas_, &CanvasWidget::brushTipDragged, this, [this](double diameter, double hardness) {
@@ -1935,7 +1952,8 @@ MainWindow::MainWindow(QWidget *parent)
             healingMode, brushMode, shapeKind, shapeRadius, shapeLineWidth, textFont, textSize, textTracking, textLeading, textStyleGroup, textAlignment, textCancel, textDone, gradientShape, gradientStyle, gradientReverse, marqueeKind, lassoKind,
             selectionMode, selectionAntialias, wandModeControl, wandTolerance, wandSampleSize, wandSample, wandContiguous, objectEdgeOffset, objectSmoothEdges, selectionModifyGroup,
             selectionAmount, moveControls, toolButtons](CanvasWidget::Tool tool) {
-        if (tool != CanvasWidget::Tool::Text)
+        // The color picker borrows the Eyedropper to sample the canvas; text being edited stays open for it to color.
+        if (tool != CanvasWidget::Tool::Text && !(tool == CanvasWidget::Tool::Eyedropper && colorPicker_))
             if (auto *editor = inlineTextEditor()) editor->finish(true);
         if (tool != CanvasWidget::Tool::Move && transformOriginalDocument_) finishPersistentTransform(true);
         const bool brush = tool == CanvasWidget::Tool::Brush || tool == CanvasWidget::Tool::Eraser || tool == CanvasWidget::Tool::Healing
@@ -1995,7 +2013,7 @@ MainWindow::MainWindow(QWidget *parent)
         textTrackingLabel_->setVisible(text); textTracking->setVisible(text);
         textLeadingLabel_->setVisible(text); textLeading->setVisible(text);
         textStyleGroup->setVisible(text); textAlignment->setVisible(text);
-        textCancel->setVisible(text); textDone->setVisible(text);
+        updateTypeBar();
         updateTransformButtons();   // visible for Move and Crop, and only while an edit waits for them
         gradientShape->setVisible(tool == CanvasWidget::Tool::Gradient); gradientStyle->setVisible(tool == CanvasWidget::Tool::Gradient);
         gradientReverse->setVisible(tool == CanvasWidget::Tool::Gradient);
@@ -2957,6 +2975,7 @@ MainWindow::MainWindow(QWidget *parent)
         editor->document()->clearUndoRedoStacks();
         syncLookControls();
         updateCommandStates();
+        updateTypeBar();
     };
     connect(canvas_, &CanvasWidget::textBoxRequested, this, [this, textFont, textSize, textAlignment, textBold, textItalic, textTracking, textLeading, beginInlineText](const QRectF &box, bool areaText) {
         TextStyle style;
@@ -3241,6 +3260,7 @@ void MainWindow::refreshPaletteSwatches()
                       || backgroundSwatch_->property("shownColor").value<QColor>() != bg;
     foregroundSwatch_->setProperty("shownColor", fg); backgroundSwatch_->setProperty("shownColor", bg);
     if (changed) { paint(foregroundSwatch_, fg); paint(backgroundSwatch_, bg); }
+    if (changed) updateTypeBar();
     if (canvas_) {
         canvas_->setPaletteForeground(session_.foregroundColor());
         if (changed) canvas_->refreshPendingGradient();
@@ -3271,7 +3291,10 @@ void MainWindow::openColorPicker(bool background)
         }
         return;
     }
-    const QColor startingColor = background ? session_.backgroundColor() : session_.foregroundColor();
+    // Captured before the picker switches the canvas to the Eyedropper, while the text is still being edited.
+    const QPointer<InlineTextEditor> textEditor = background ? nullptr : inlineTextEditor();
+    const QColor startingColor = textEditor ? textEditor->colorAtSelection()
+        : background ? session_.backgroundColor() : session_.foregroundColor();
     if (colorPicker_) {
         // With the picker open, a click on the foreground or background swatch samples its color, as the canvas does;
         // the palette is as it was until OK (mac 60a4f9c). One picker for the app (mac 096dbe2).
@@ -3289,7 +3312,7 @@ void MainWindow::openColorPicker(bool background)
     colorPicker_ = picker;
     colorPickerBackground_ = background;
     colorPickerPreviousTool_ = int(canvas_->tool());
-    canvas_->setTool(CanvasWidget::Tool::Eyedropper);
+    canvas_->setTool(CanvasWidget::Tool::Eyedropper);   // the text being edited stays open: see the toolChanged handler
 
     // Keep edits provisional until OK. While the non-modal picker is open the
     // canvas remains clickable and feeds its composited color into the picker.
@@ -3300,7 +3323,6 @@ void MainWindow::openColorPicker(bool background)
     };
     // With text being edited, the foreground color is the color of the selected letters (all the text when nothing
     // is selected): the picker previews on them, and Cancel takes the preview back.
-    const QPointer<InlineTextEditor> textEditor = background ? nullptr : inlineTextEditor();
     if (textEditor) {
         connect(picker, &ColorPickerDialog::currentColorChanged, textEditor, [textEditor](const QColor &color) {
             textEditor->previewLetterFormat([textEditor, color] { textEditor->applyColor(color.toRgb()); });
@@ -8630,6 +8652,25 @@ void MainWindow::updateMenuRestoreButton()
     }
 }
 
+void MainWindow::updateTypeBar()
+{
+    if (!textColorSwatch_ || !canvas_) return;
+    const bool active = canvas_->tool() == CanvasWidget::Tool::Text;
+    const bool editing = inlineTextEditor() != nullptr;
+    textColorLabel_->setVisible(active); textColorSwatch_->setVisible(active);
+    // The foreground color is the text's: it follows the letters under the caret while text is edited.
+    const QColor color = session_.paletteColor(false);
+    QPixmap chip(22, 14); chip.fill(color);
+    { QPainter p(&chip); p.setPen(QColor(0, 0, 0, 90)); p.drawRect(chip.rect().adjusted(0, 0, -1, -1)); }
+    textColorSwatch_->setIcon(QIcon(chip)); textColorSwatch_->setIconSize(chip.size());
+    textColorSwatch_->setProperty("shownColor", color);
+    textColorSwatch_->setToolTip(editing ? tr("Color of the selected letters, or all the text") : tr("Color of the next text"));
+    textCancelButton_->setVisible(active && editing); textDoneButton_->setVisible(active && editing);
+    const Layer *layer = session_.activeLayer();
+    textEditButton_->setVisible(active && !editing);
+    textEditButton_->setEnabled(layer && layer->text && !layer->image.isNull());
+}
+
 void MainWindow::updateShapeBar()
 {
     if (!shapeFillSwatch_ || !canvas_) return;
@@ -8712,6 +8753,7 @@ void MainWindow::syncDocumentViews(bool compositeChanged)
         if (const auto kind = session_.selectedShapeKind(); kind && *kind != canvas_->shapeKind()) canvas_->setShapeKind(*kind);
     }
     updateShapeBar();
+    updateTypeBar();
     if (enteringCanvas) QTimer::singleShot(0, canvas_, [this, focusBeforeEntry] {
         QWidget *current = QApplication::focusWidget();
         if (canvas_->isVisible() && (!current || current == focusBeforeEntry || !current->isVisible())) canvas_->setFocus(Qt::OtherFocusReason);

@@ -311,6 +311,9 @@ void CanvasWidget::setMoviePreview(const QUuid &layerId, const QImage &frame)
 
 void CanvasWidget::applyPreviewState(Document &snapshot) const
 {
+    // A distortion being shaped shows the layers already warped into it, not only its outline.
+    if ((pendingDistortion_ || (movingLayer_ && transformDrag_ == TransformDrag::Distort)) && session_ && session_->document() == document_)
+        session_->distortLayersInto(snapshot, distortionCorners_, transformMask_);
     // The frame playing in place of the movie layer's own; it may be decoded smaller, and is shown at the layer's size.
     if (moviePreview_) for (Layer &layer : snapshot.layers) if (layer.id == moviePreview_->first && layer.movie) {
         layer.image = moviePreview_->second; break;
@@ -581,7 +584,7 @@ void CanvasWidget::resolvePendingDistortion(bool apply)
     if (apply) { QPolygonF polygon; for (const QPointF &point : distortionCorners_) polygon << point; emit layerDistortionRequested(polygon, transformMask_); }
     pendingDistortion_ = false;
     emit pendingDistortionChanged(false);
-    update();
+    invalidateDocument();
 }
 
 void CanvasWidget::resolvePendingCrop(bool apply)
@@ -1655,11 +1658,29 @@ void CanvasWidget::mousePressEvent(QMouseEvent *event)
         for (const Layer &layer : document_->layers) if (layer.id == *document_->activeLayerId) { currentActive = &layer; break; }
         const bool activeContains = currentActive && !currentActive->group && transformContains(transformMask_ ? currentActive->maskPlacement.value_or(currentActive->transform) : currentActive->transform, pressPoint);
         const bool groupContains = !currentGroupBounds.isEmpty() && currentGroupBounds.contains(pressPoint);
-        const bool forcePick = event->modifiers().testFlag(Qt::ControlModifier);
+        // A press on one of the shown transform handles is meant for what they belong to: Ctrl there distorts, so it must
+        // not also pick whatever layer lies under the handle (a handle on a text layer's edge is often over the background).
+        bool onShownHandle = false;
+        if (transformControlsVisible()) {
+            const double tolerance = 8.0 / zoom_;
+            const std::array<QPoint, 8> signs = {QPoint(-1,-1), QPoint(0,-1), QPoint(1,-1), QPoint(-1,0),
+                                                 QPoint(1,0), QPoint(-1,1), QPoint(0,1), QPoint(1,1)};
+            if (!currentGroupBounds.isEmpty()) {
+                for (const QPoint sign : signs)
+                    if (QLineF(pressPoint, QPointF(currentGroupBounds.center().x() + sign.x() * currentGroupBounds.width() / 2.0,
+                                                   currentGroupBounds.center().y() + sign.y() * currentGroupBounds.height() / 2.0)).length() <= tolerance) onShownHandle = true;
+            } else if (currentActive && !currentActive->group && !currentActive->image.isNull()) {
+                const LayerTransform shown = transformMask_ ? currentActive->maskPlacement.value_or(currentActive->transform) : currentActive->transform;
+                QTransform toDocument; toDocument.translate(shown.center().x(), shown.center().y()); toDocument.rotate(shown.rotation);
+                for (const QPoint sign : signs)
+                    if (QLineF(pressPoint, toDocument.map(QPointF(sign.x() * shown.size.width() / 2.0, sign.y() * shown.size.height() / 2.0))).length() <= tolerance) onShownHandle = true;
+            }
+        }
+        const bool forcePick = event->modifiers().testFlag(Qt::ControlModifier) && !onShownHandle;
         // Ctrl-Shift-click adds the layer under the pointer to the selection, or takes it out again, whichever way Auto
         // Select is set (mac extendSelection); the press then drags what is selected.
         if (forcePick && event->modifiers().testFlag(Qt::ShiftModifier) && underPointer) emit layerSelectionExtendRequested(*underPointer);
-        else if (underPointer && *underPointer != *document_->activeLayerId
+        else if (underPointer && !onShownHandle && *underPointer != *document_->activeLayerId
             // Control flips Auto Select for as long as it is held (mac bca8f13): with the box off it picks the layer under
             // the pointer; with it on, a press drags the active layer instead of picking.
             && (forcePick ? !transformAutoSelect_ : (transformAutoSelect_ && !activeContains && !groupContains))) {
@@ -1966,7 +1987,7 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
             else if (resizeSign_ == QPoint(0, 1)) moved = {2, 3};
             else if (resizeSign_ == QPoint(-1, 0)) moved = {3, 0};
             for (int index : moved) distortionCorners_[size_t(index)] += delta;
-            update(); event->accept(); return;
+            invalidateDocument(); event->accept(); return;
         }
         if (!transformOriginals_.isEmpty()) {
             LayerTransform group = transformStart_;

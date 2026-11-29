@@ -280,6 +280,30 @@ private slots:
         QVERIFY(s.document()->layers[0].maskPlacement->flipX);
     }
     // DistortTests
+    // Text is warped from its letters drawn afresh at the size the shape enlarges them to, not from its enlarged pixels:
+    // far fewer soft, half-covered pixels along the stretched letters' edges.
+    void distortingTextKeepsEnlargedLettersSharp()
+    {
+        const auto softShare = [](bool keepText) {
+            EditorSession s; s.createDocument(900, 500);
+            if (!s.addText(QStringLiteral("all"), QRectF(50, 50, 200, 80), QStringLiteral("Ubuntu Sans"), 48, false, false, false, 0, Qt::black, false)) return -1.0;
+            if (!keepText) s.document()->layers.last().text.reset();
+            const LayerTransform t = s.activeLayer()->transform;
+            const QPointF o = t.origin; const QSizeF z = t.size * 3;   // three times as big, a little in perspective
+            if (!s.distortSelectedLayers({o, o + QPointF(z.width(), -20), o + QPointF(z.width(), z.height() + 20), o + QPointF(0, z.height())})) return -1.0;
+            const QImage out = LayerRenderer::flattened(*s.document());
+            qint64 soft = 0, covered = 0;
+            for (int y = 0; y < out.height(); ++y) for (int x = 0; x < out.width(); ++x) {
+                const int alpha = qAlpha(out.pixel(x, y));
+                if (alpha > 0) ++covered;
+                if (alpha > 25 && alpha < 230) ++soft;
+            }
+            return covered ? double(soft) / double(covered) : -1.0;
+        };
+        const double fromPixels = softShare(false), fromText = softShare(true);
+        QVERIFY(fromPixels > 0 && fromText > 0);
+        QVERIFY2(fromText < fromPixels * 0.6, qPrintable(QStringLiteral("soft share: text %1, pixels %2").arg(fromText).arg(fromPixels)));
+    }
     void distortWarpsLayerIntoShapeOneUndoStep()
     {
         EditorSession s; s.createDocument(100, 60);
@@ -297,6 +321,25 @@ private slots:
         QCOMPARE(alphaAt(out, 50, 12), 255); QCOMPARE(alphaAt(out, 15, 25), 255);
         QCOMPARE(alphaAt(out, 50, 28), 0); QCOMPARE(alphaAt(out, 80, 12), 0);
         s.undo(); QCOMPARE(s.activeLayer()->transform.size, QSizeF(20, 20));
+    }
+    // The live preview the canvas shows while corners are dragged is the distortion Apply makes, and leaves the document alone
+    void distortPreviewMatchesAppliedResult()
+    {
+        EditorSession s; s.createDocument(100, 60);
+        s.insertImage(solid(20, 20, Qt::red), QStringLiteral("Red"));
+        s.document()->layers[0].transform.origin = {10, 10};
+        const std::array<QPointF, 4> shape{QPointF(20, 10), QPointF(50, 10), QPointF(70, 40), QPointF(5, 40)};
+        const int count = s.history().undoCount();
+        Document preview = *s.document();
+        QCOMPARE(s.distortLayersInto(preview, shape), 1);
+        QCOMPARE(s.history().undoCount(), count);
+        QCOMPARE(s.activeLayer()->transform.size, QSizeF(20, 20));
+        QVERIFY(s.distortSelectedLayers(shape));
+        QCOMPARE(preview.layers[0].transform.origin, s.activeLayer()->transform.origin);
+        QCOMPARE(preview.layers[0].transform.size, s.activeLayer()->transform.size);
+        QCOMPARE(preview.layers[0].image, s.activeLayer()->image);
+        Document degenerate = *s.document();
+        QCOMPARE(s.distortLayersInto(degenerate, {QPointF(1, 1), QPointF(1, 1), QPointF(1, 1), QPointF(1, 1)}), 0);
     }
     void distortedLayerIsTrimmedToVisiblePixels()
     {
@@ -615,6 +658,29 @@ private slots:
         const QPointF origin = s.activeLayer()->transform.origin;
         QVERIFY2(near(origin, QPointF(170, 100 + 10), 0.5) || near(origin, QPointF(170, 110), 0.5), qPrintable(QString("%1,%2").arg(origin.x()).arg(origin.y())));
         s.undo(); QCOMPARE(s.activeLayer()->transform.origin, QPointF(150, 100));
+    }
+    // Ctrl on a corner handle distorts the selected layer; it does not pick the layer under the handle (the background
+    // just outside the selected layer's edge), whichever way Auto Select is set
+    void controlOnHandleDistortsInsteadOfPicking()
+    {
+        for (const bool autoSelect : {false, true}) {
+            MainWindow w; w.resize(900, 700); w.show(); QVERIFY(QTest::qWaitForWindowExposed(&w));
+            EditorSession &s = w.session(); s.createDocument(400, 300);
+            s.insertImage(solid(400, 300, Qt::white), QStringLiteral("Background"));
+            s.insertImage(solid(100, 100, Qt::red), QStringLiteral("Red")); w.syncDocumentViews();
+            const QUuid red = s.activeLayer()->id;
+            CanvasWidget *c = w.canvas(); c->setZoom(1.0); c->setPanOffset({}); c->setTool(CanvasWidget::Tool::Move);
+            c->setTransformAutoSelect(autoSelect);
+            bool pending = false; QObject::connect(c, &CanvasWidget::pendingDistortionChanged, c, [&](bool on) { pending = on; });
+            const QPoint o = c->canvasRect().topLeft().toPoint();
+            const QPoint a = o + QPoint(146, 96), b = o + QPoint(170, 120);   // just outside the red layer's top-left corner
+            QTest::mousePress(c, Qt::LeftButton, Qt::ControlModifier, a);
+            QMouseEvent mv(QEvent::MouseMove, QPointF(b), QPointF(b), Qt::LeftButton, Qt::LeftButton, Qt::ControlModifier);
+            QCoreApplication::sendEvent(c, &mv);
+            QTest::mouseRelease(c, Qt::LeftButton, Qt::ControlModifier, b);
+            QCOMPARE(s.activeLayer()->id, red);
+            QVERIFY(pending);
+        }
     }
 };
 

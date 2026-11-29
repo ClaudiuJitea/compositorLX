@@ -227,3 +227,10 @@ target_link_libraries(lens_benchmark PRIVATE compositor_core)
 
 add_executable(feature_benchmark ../tools/FeatureBenchmark.cpp)
 target_link_libraries(feature_benchmark PRIVATE compositor_ui)
+
+add_executable(tool_smoke_tests
+    TestToolSmoke.cpp
+)
+target_include_directories(tool_smoke_tests PRIVATE ../src ../vendor/compositor-rendering)
+target_link_libraries(tool_smoke_tests PRIVATE compositor_ui Qt6::Test)
+add_test(NAME tool_smoke_tests COMMAND tool_smoke_tests -platform offscreen)
