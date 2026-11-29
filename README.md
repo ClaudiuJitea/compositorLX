@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.7.6.3-blue"></a>
+  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.7.6.4-blue"></a>
   <img alt="License" src="https://img.shields.io/badge/license-MIT-5b8def">
   <img alt="Qt" src="https://img.shields.io/badge/Qt-6.5+-41CD52">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86__64-orange">
@@ -21,6 +21,10 @@
 </p>
 
 ## What's new
+
+**0.7.6.4: an Ubuntu theme and a complete light theme.**
+- View › Theme › Ubuntu: Ubuntu's grays, rounded menus with a gray highlight, and orange pill-shaped OK and Save buttons.
+- The light theme now reaches the rulers, the Levels, Curves and Camera Raw graphs, and the checkerboard behind layer thumbnails.
 
 **0.7.6.3: live distort and easier text.**
 - Distort shows the result live while you drag a corner.
@@ -69,11 +73,11 @@ Download the [AppImage or Debian package](https://github.com/ClaudiuJitea/compos
 
 ```sh
 # AppImage: everything bundled
-chmod +x CompositorLX-0.7.6.3-x86_64.AppImage
-./CompositorLX-0.7.6.3-x86_64.AppImage
+chmod +x CompositorLX-0.7.6.4-x86_64.AppImage
+./CompositorLX-0.7.6.4-x86_64.AppImage
 
 # Debian / Ubuntu: use apt, which installs the libraries it needs (dpkg -i doesn't)
-sudo apt install ./compositorlx_0.7.6.3_amd64.deb
+sudo apt install ./compositorlx_0.7.6.4_amd64.deb
 ```
 
 A Vulkan driver is optional; without one the CPU renders everything. Verify downloads with `sha256sum --check SHA256SUMS`.
@@ -95,6 +99,7 @@ The first configure downloads a checksum-pinned ONNX Runtime and the U²-Net mod
 
 ## Version history
 
+- **0.7.6.4**: Ubuntu theme; the light theme reaches rulers, graphs and thumbnails.
 - **0.7.6.3**: live distort, sharp distorted text, Type bar color swatch and Edit Text.
 - **0.7.6.2**: smooth painting on large pictures, working tool shortcuts, a new eyedropper.
 - **0.7.6.1**: UI polish: slim sliders, flat controls, smaller menus, dialogs sized to their titles.

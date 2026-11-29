@@ -1,6 +1,7 @@
 #include <algorithm>
 #include "ui/CanvasRulerWidget.h"
 #include "ui/CanvasWidget.h"
+#include "ui/EditorStyle.h"
 
 #include <QPainter>
 #include <QMouseEvent>
@@ -42,8 +43,9 @@ void CanvasRulerCornerWidget::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event)
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(51, 51, 51));
-    painter.setPen(QPen(QColor(255, 255, 255, 71), 1));
+    const theme::PaintedColors colors = theme::paintedColors(palette());
+    painter.fillRect(rect(), colors.ruler);
+    painter.setPen(QPen(colors.rulerCornerMark, 1));
     painter.drawLine(5, height() - 4, width() - 4, 5);
 }
 
@@ -98,7 +100,8 @@ void CanvasRulerWidget::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event)
     QPainter painter(this);
-    painter.fillRect(rect(), QColor(51, 51, 51));
+    const theme::PaintedColors colors = theme::paintedColors(palette());
+    painter.fillRect(rect(), colors.ruler);
 
     if (!session_.hasDocument() || !canvas_) {
         return;
@@ -113,9 +116,9 @@ void CanvasRulerWidget::paintEvent(QPaintEvent *event)
     painter.setFont(rulerFont());
     const double baseline = 1.0 + painter.fontMetrics().ascent();   // the numbers' tops sit one pixel inside the ruler
 
-    const QColor tickColor(158, 158, 158);
-    const QColor labelColor(199, 199, 199);
-    const QColor hairlineColor(20, 20, 20);
+    const QColor tickColor = colors.rulerTick;
+    const QColor labelColor = colors.rulerLabel;
+    const QColor hairlineColor = colors.rulerHairline;
 
     const QPointF originInThis = mapFromGlobal(canvas_->mapToGlobal(cRect.topLeft()));
     const double origin = (axis_ == CanvasGuide::Axis::Horizontal) ? originInThis.x() : originInThis.y();

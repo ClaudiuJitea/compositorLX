@@ -759,15 +759,16 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override
     {
-        QPainter painter(this); painter.fillRect(rect(), QColor(18, 19, 22));
+        const theme::PaintedColors colors = theme::paintedColors(palette());
+        QPainter painter(this); painter.fillRect(rect(), colors.graph);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1));
+        painter.setPen(QPen(colors.graphGrid, 1));
         for (int i = 0; i <= 4; ++i) { const double fraction = i / 4.0; painter.drawLine(QPointF(fraction * width(), 0), QPointF(fraction * width(), height())); painter.drawLine(QPointF(0, fraction * height()), QPointF(width(), fraction * height())); }
         if (!settings) return;
         const int channel = std::clamp(settings->channel, 0, 3);
         QPainterPath path;
         for (int x = 0; x <= 255; ++x) { const QPointF point(x / 255.0 * width(), (1 - settings->value(x, channel) / 255.0) * height()); if (!x) path.moveTo(point); else path.lineTo(point); }
-        painter.setPen(QPen(Qt::white, 2)); painter.setBrush(Qt::NoBrush); painter.drawPath(path);
+        painter.setPen(QPen(colors.graphLine, 2)); painter.setBrush(Qt::NoBrush); painter.drawPath(path);
         const auto &curve = settings->channels[size_t(channel)];
         painter.setPen(QPen(QColor(25, 25, 25), 1));
         for (int i = 0; i < curve.size(); ++i) { const QPointF point(curve[i].x / 255.0 * width(), (1 - curve[i].y / 255.0) * height()); painter.setBrush(i == selected_ ? palette().color(QPalette::Highlight) : Qt::white); painter.drawEllipse(point, 4, 4); }
@@ -816,9 +817,10 @@ public:
 protected:
     void paintEvent(QPaintEvent *) override
     {
-        QPainter painter(this); painter.fillRect(rect(), QColor(18, 19, 22)); if (!histogram || !channel) return;
+        const theme::PaintedColors palette = theme::paintedColors(this->palette());
+        QPainter painter(this); painter.fillRect(rect(), palette.graph); if (!histogram || !channel) return;
         const int selected = std::clamp(channel(), 0, 3); const auto &bins = (*histogram)[size_t(selected)]; double peak = 0; for (double value : bins) peak = std::max(peak, value); if (peak <= 0) return;
-        const QColor colors[] = {QColor(180, 184, 190), QColor(230, 70, 70), QColor(70, 210, 100), QColor(70, 130, 235)}; painter.setPen(Qt::NoPen); painter.setBrush(colors[selected]);
+        const QColor colors[] = {palette.graphLuminance, QColor(230, 70, 70), QColor(70, 210, 100), QColor(70, 130, 235)}; painter.setPen(Qt::NoPen); painter.setBrush(colors[selected]);
         for (int x = 0; x < 256; ++x) { const double height = std::clamp(bins[size_t(x)] / peak, 0.0, 1.0) * this->height(); painter.drawRect(QRectF(x * width() / 256.0, this->height() - height, width() / 256.0 + .5, height)); }
     }
 };
@@ -3907,6 +3909,7 @@ void MainWindow::createActions()
     auto *themeGroup = new QActionGroup(themeMenu);
     for (const auto &[mode, label, name] : {std::tuple{ThemeMode::Dark, tr("&Dark"), QStringLiteral("themeDark")},
                                             std::tuple{ThemeMode::Light, tr("&Light"), QStringLiteral("themeLight")},
+                                            std::tuple{ThemeMode::Ubuntu, tr("&Ubuntu"), QStringLiteral("themeUbuntu")},
                                             std::tuple{ThemeMode::System, tr("Follow &System"), QStringLiteral("themeSystem")}}) {
         QAction *choice = themeMenu->addAction(label);
         choice->setObjectName(name);

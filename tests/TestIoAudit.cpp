@@ -1947,8 +1947,10 @@ void TestIoAudit::layerThumbnailsTakeTheCanvasShapeAndPlacement()
     QVERIFY(!wide.isNull());
     QCOMPARE(wide.size(), QSize(36, 18));               // the canvas's shape in a 36 px box
     QCOMPARE(pixelAt(wide, 2, 2), qRgb(255, 0, 0));     // top-left quarter
-    QVERIFY(qRed(pixelAt(wide, 30, 12)) < 200);         // the rest is checkerboard
-    QVERIFY(qRed(pixelAt(wide, 2, 15)) < 200);          // not flipped
+    // The rest is the gray checkerboard (dark or light with the scheme), not red; and not flipped.
+    const auto gray = [](QRgb pixel) { return qRed(pixel) == qGreen(pixel) && qGreen(pixel) == qBlue(pixel); };
+    QVERIFY(gray(pixelAt(wide, 30, 12)));
+    QVERIFY(gray(pixelAt(wide, 2, 15)));
     QCOMPARE(thumbnailOf(documentWith(QSize(300, 600), {imageLayer(QStringLiteral("T"), solid(10, 10, Qt::red))})).size(), QSize(18, 36));
 }
 

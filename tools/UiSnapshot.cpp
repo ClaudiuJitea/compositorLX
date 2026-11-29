@@ -10,6 +10,8 @@
 #include <QDir>
 #include <QFile>
 #include <QLineEdit>
+#include <QMenu>
+#include <QMenuBar>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QAbstractItemView>
@@ -114,7 +116,7 @@ int main(int argc, char **argv)
     for (const Layer &layer : s.document()->layers) if (layer.name == QLatin1String("Sky")) { s.selectLayer(layer.id); s.selectMaskTarget(false); break; }
     s.deselect();
     window.syncDocumentViews();
-    const char *dialogs[] = {"commandGridSettings", "commandColorRange", "cmdDither", "cmdLensEffects", "cmdLevels", "cmdHueSaturation", "cmdGaussianBlur", "cmdCameraRaw", "cmdBlackWhite", "cmdCanvasSize", "cmdImageSize"};
+    const char *dialogs[] = {"commandGridSettings", "commandColorRange", "cmdDither", "cmdLensEffects", "cmdLevels", "cmdCurves", "cmdHueSaturation", "cmdGaussianBlur", "cmdCameraRaw", "cmdBlackWhite", "cmdCanvasSize", "cmdImageSize"};
     for (const char *name : dialogs) {
         QAction *action = window.findChild<QAction *>(QLatin1String(name));
         if (!action) { qWarning() << "no action" << name; continue; }
@@ -146,6 +148,29 @@ int main(int argc, char **argv)
         });
         action->trigger();
         QApplication::processEvents();
+    }
+    // An open menu: the File menu, its first item hovered.
+    if (QMenu *file = window.menuBar()->actions().isEmpty() ? nullptr : window.menuBar()->actions().first()->menu()) {
+        file->popup(window.mapToGlobal(QPoint(10, 30)));
+        QTest::qWait(300);
+        for (QAction *action : file->actions()) if (action->isEnabled() && !action->isSeparator()) { file->setActiveAction(action); break; }
+        QTest::qWait(100);
+        file->grab().save(QDir(out).filePath(QStringLiteral("menu-file.png")));
+        file->close();
+    }
+    // Menu item states side by side: enabled, disabled, checked, hovered, a disabled one with a shortcut.
+    {
+        QMenu states(&window);
+        states.addAction(QStringLiteral("Enabled item"))->setShortcut(QKeySequence(QStringLiteral("Ctrl+L")));
+        QAction *disabled = states.addAction(QStringLiteral("Disabled item")); disabled->setShortcut(QKeySequence(QStringLiteral("Ctrl+M"))); disabled->setEnabled(false);
+        QAction *checked = states.addAction(QStringLiteral("Checked item")); checked->setCheckable(true); checked->setChecked(true);
+        QAction *unchecked = states.addAction(QStringLiteral("Unchecked item")); unchecked->setCheckable(true);
+        QAction *hovered = states.addAction(QStringLiteral("Hovered item"));
+        states.addAction(QStringLiteral("Disabled again"))->setEnabled(false);
+        states.popup(window.mapToGlobal(QPoint(200, 200)));
+        QTest::qWait(300); states.setActiveAction(hovered); QTest::qWait(100);
+        states.grab().save(QDir(out).filePath(QStringLiteral("menu-states.png")));
+        states.close();
     }
     // The unsaved-changes prompt: closing the window with an edited document asks; grab it, then cancel.
     QTimer::singleShot(800, [&] {

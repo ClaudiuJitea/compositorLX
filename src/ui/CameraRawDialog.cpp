@@ -1,5 +1,6 @@
 #include "ui/AsyncImagePreview.h"
 #include "ui/CameraRawDialog.h"
+#include "ui/EditorStyle.h"
 #include "ui/NumericScrub.h"
 #include "rendering/RasterOperations.h"
 #include "rendering/LayerRenderer.h"
@@ -90,7 +91,8 @@ void ScopeWidget::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
-    p.fillRect(rect(), QColor(30, 30, 30));
+    const theme::PaintedColors colors = theme::paintedColors(palette());
+    p.fillRect(rect(), theme::isDark(palette()) ? QColor(30, 30, 30) : colors.graph);
 
     const double w = width();
     const double h = height();
@@ -129,7 +131,7 @@ void ScopeWidget::paintEvent(QPaintEvent *)
                 if (val > 0.0) {
                     const double alpha = std::min(1.0, val / maxVal);
                     p.fillRect(QRectF(col * cellW, h - (row + 1) * cellH, cellW + 0.5, cellH + 0.5),
-                               QColor(255, 255, 255, int(40 + 215 * alpha)));
+                               [&] { QColor dot = colors.graphDots; dot.setAlpha(int(40 + 215 * alpha)); return dot; }());
                 }
             }
         }
@@ -501,12 +503,13 @@ protected:
     CurvePoint fromWidget(const QPointF &p) const { return {std::clamp(p.x() / std::max(1, width()), 0.0, 1.0), std::clamp(1.0 - p.y() / std::max(1, height()), 0.0, 1.0)}; }
     void paintEvent(QPaintEvent *) override
     {
-        QPainter painter(this); painter.fillRect(rect(), QColor(18, 19, 22)); painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QPen(QColor(255, 255, 255, 30), 1));
+        const theme::PaintedColors painted = theme::paintedColors(palette());
+        QPainter painter(this); painter.fillRect(rect(), painted.graph); painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(painted.graphGrid, 1));
         for (int i = 0; i <= 4; ++i) { const double f = i / 4.0; painter.drawLine(QPointF(f * width(), 0), QPointF(f * width(), height())); painter.drawLine(QPointF(0, f * height()), QPointF(width(), f * height())); }
         if (!curve) return;
         const auto table = channel == 0 ? curve->toneTable() : curve->channelTable(points());
-        const QColor colors[] = {Qt::white, QColor(230, 70, 70), QColor(70, 210, 100), QColor(70, 130, 235)};
+        const QColor colors[] = {painted.graphLine, QColor(230, 70, 70), QColor(70, 210, 100), QColor(70, 130, 235)};
         QPainterPath path;
         for (int i = 0; i < 256; ++i) { const QPointF at(i / 255.0 * width(), (1.0 - double(table[size_t(i)])) * height()); if (!i) path.moveTo(at); else path.lineTo(at); }
         painter.setPen(QPen(colors[std::clamp(channel, 0, 3)], 2)); painter.setBrush(Qt::NoBrush); painter.drawPath(path);
@@ -793,7 +796,7 @@ protected:
         QRadialGradient neutral(disk.center(), disk.width()/2);
         neutral.setColorAt(0, QColor(128,128,128,255)); neutral.setColorAt(1, QColor(128,128,128,0));
         painter.setBrush(neutral); painter.drawEllipse(disk);
-        painter.setBrush(Qt::NoBrush); painter.setPen(QColor(255, 255, 255, 200)); painter.drawEllipse(disk);
+        painter.setBrush(Qt::NoBrush); painter.setPen(theme::isDark(palette()) ? QColor(255, 255, 255, 200) : QColor(0, 0, 0, 60)); painter.drawEllipse(disk);
         const double radius = disk.width() / 2, angle = hue_->value() * M_PI / 180, distance = saturation_->value() / 100 * radius;
         painter.setBrush(Qt::white); painter.setPen(QColor(30, 30, 30));
         painter.drawEllipse(disk.center() + QPointF(std::cos(angle) * distance, -std::sin(angle) * distance), 5, 5);

@@ -7,6 +7,8 @@
 #include "ui/MainWindow.h"
 #include <QAction>
 #include <QDialogButtonBox>
+#include <QVBoxLayout>
+#include <QMenu>
 #include <QPushButton>
 #include <QToolButton>
 #include <QSpinBox>
@@ -26,7 +28,7 @@ private slots:
     {
         const QRegularExpression leftover(QStringLiteral("@[A-Za-z]+@"));
         const QFont font = QApplication::font();
-        for (const QPalette &palette : {theme::darkPalette(theme::systemAccent()), theme::lightPalette(theme::systemAccent()), QPalette()}) {
+        for (const QPalette &palette : {theme::darkPalette(theme::systemAccent()), theme::lightPalette(theme::systemAccent()), theme::ubuntuPalette(), QPalette()}) {
             const QString sheet = editorStyleSheet(palette, font);
             QVERIFY(!sheet.isEmpty());
             QVERIFY2(!leftover.match(sheet).hasMatch(), qPrintable(leftover.match(sheet).captured()));
@@ -34,7 +36,50 @@ private slots:
         }
         QCOMPARE(themeModeFromKey(themeModeKey(ThemeMode::Light)), ThemeMode::Light);
         QCOMPARE(themeModeFromKey(themeModeKey(ThemeMode::System)), ThemeMode::System);
+        QCOMPARE(themeModeFromKey(themeModeKey(ThemeMode::Ubuntu)), ThemeMode::Ubuntu);
         QCOMPARE(themeModeFromKey(QString()), ThemeMode::Dark);
+    }
+
+    // The Ubuntu look: Yaru's grays, popover menus with a gray hover, and the dialog's accepting button an orange pill
+    // while the others stay gray. Back on Dark, no button is orange.
+    void ubuntuThemeHasOrangeSuggestedButtonsAndGrayMenus()
+    {
+        applyEditorTheme(*qApp, ThemeMode::Ubuntu);
+        QCOMPARE(currentThemeMode(), ThemeMode::Ubuntu);
+        QCOMPARE(qApp->palette().color(QPalette::Window), QColor(44, 44, 44));
+        const QString sheet = qApp->styleSheet();
+        QVERIFY(!QRegularExpression(QStringLiteral("@[A-Za-z]+@")).match(sheet).hasMatch());
+        QVERIFY(sheet.contains(QStringLiteral("QMenu::item:selected { background: #515151")));
+        QDialog dialog; dialog.setWindowTitle(QStringLiteral("Gaussian Blur"));
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog); layout->addWidget(buttons);
+        dialog.show(); QVERIFY(QTest::qWaitForWindowExposed(&dialog));
+        QPushButton *ok = buttons->button(QDialogButtonBox::Ok), *cancel = buttons->button(QDialogButtonBox::Cancel);
+        QVERIFY(ok->property("suggested").toBool());
+        QVERIFY(!cancel->property("suggested").toBool());
+        const auto middle = [](QWidget *button) { const QImage image = button->grab().toImage(); return image.pixelColor(image.width() / 4, image.height() / 2); };
+        const QColor okColor = middle(ok), cancelColor = middle(cancel);
+        QVERIFY2(okColor.red() > 150 && okColor.blue() < 60, qPrintable(okColor.name()));   // orange
+        QVERIFY2(qAbs(cancelColor.red() - cancelColor.blue()) < 8, qPrintable(cancelColor.name()));   // gray
+        // A disabled menu item is clearly dimmer than an enabled one (the Ubuntu item rule once hid the difference).
+        {
+            QMenu menu; menu.addAction(QStringLiteral("Enabled Enabled")); menu.addAction(QStringLiteral("Disabled Disabled"))->setEnabled(false);
+            menu.popup(QPoint(100, 100)); QVERIFY(QTest::qWaitForWindowExposed(&menu));
+            const QImage image = menu.grab().toImage();
+            const auto brightestIn = [&](QAction *action) {
+                const QRect row = menu.actionGeometry(action); int best = 0;
+                for (int y = row.top(); y <= row.bottom(); ++y) for (int x = row.left(); x <= row.right(); ++x) best = std::max(best, qGray(image.pixel(x, y)));
+                return best;
+            };
+            const int enabledText = brightestIn(menu.actions().at(0)), disabledText = brightestIn(menu.actions().at(1));
+            QVERIFY2(enabledText - disabledText > 60, qPrintable(QStringLiteral("%1 vs %2").arg(enabledText).arg(disabledText)));
+            menu.close();
+        }
+        applyEditorTheme(*qApp, ThemeMode::Dark);
+        QCoreApplication::processEvents();
+        const QColor darkOk = middle(ok);
+        QVERIFY2(!(darkOk.red() > 150 && darkOk.blue() < 60), qPrintable(darkOk.name()));
+        dialog.close();
     }
 
     void themeMenuOffersThreeModes()
@@ -43,6 +88,7 @@ private slots:
         QVERIFY(window.findChild<QAction *>(QStringLiteral("themeDark")));
         QVERIFY(window.findChild<QAction *>(QStringLiteral("themeLight")));
         QVERIFY(window.findChild<QAction *>(QStringLiteral("themeSystem")));
+        QVERIFY(window.findChild<QAction *>(QStringLiteral("themeUbuntu")));
         QVERIFY(window.findChild<QAction *>(QStringLiteral("commandViewMaskAlone")));
     }
 

@@ -6,6 +6,9 @@
 #include <QApplication>
 #include <QColor>
 #include <QDialog>
+#include <QDialogButtonBox>
+#include <QAbstractButton>
+#include <QStyle>
 #include <QFontMetrics>
 #include <QEvent>
 #include <QFont>
@@ -22,17 +25,21 @@ namespace compositor {
 
 // How the editor looks. Dark is the editor's own neutral dark (the default, as image editors are, so colors are judged
 // against a quiet surround); Light is its light counterpart; System takes the desktop's palette (Breeze, Adwaita, a high-
-// contrast scheme...) and follows it as it changes. All three build the same stylesheet from palette roles.
-enum class ThemeMode { Dark, Light, System };
+// contrast scheme...) and follows it as it changes. Ubuntu is a dark scheme in the look of Ubuntu's own apps: Yaru's
+// grays, rounded popover menus with a gray hover, and orange pill-shaped suggested buttons. All build the same stylesheet
+// from palette roles; Ubuntu adds its shapes on top (ubuntuStyleSheet).
+enum class ThemeMode { Dark, Light, System, Ubuntu };
 
 inline QString themeModeKey(ThemeMode mode)
 {
-    return mode == ThemeMode::Light ? QStringLiteral("light") : mode == ThemeMode::System ? QStringLiteral("system") : QStringLiteral("dark");
+    return mode == ThemeMode::Light ? QStringLiteral("light") : mode == ThemeMode::System ? QStringLiteral("system")
+        : mode == ThemeMode::Ubuntu ? QStringLiteral("ubuntu") : QStringLiteral("dark");
 }
 
 inline ThemeMode themeModeFromKey(const QString &key)
 {
-    return key == QLatin1String("light") ? ThemeMode::Light : key == QLatin1String("system") ? ThemeMode::System : ThemeMode::Dark;
+    return key == QLatin1String("light") ? ThemeMode::Light : key == QLatin1String("system") ? ThemeMode::System
+        : key == QLatin1String("ubuntu") ? ThemeMode::Ubuntu : ThemeMode::Dark;
 }
 
 inline ThemeMode savedThemeMode()
@@ -51,6 +58,26 @@ inline QColor mix(const QColor &a, const QColor &b, double t)
 }
 
 inline bool isDark(const QPalette &palette) { return palette.color(QPalette::Window).lightnessF() < 0.5; }
+
+// Colors for the painted widgets that the stylesheet cannot reach: the canvas rulers, the graph wells of Levels,
+// Curves and Camera Raw, and the checkerboard behind layer thumbnails. The dark values are the original ones.
+struct PaintedColors {
+    QColor ruler, rulerTick, rulerLabel, rulerHairline, rulerCornerMark;
+    QColor graph, graphGrid, graphLine, graphLuminance, graphDots;
+    QColor checkerDark, checkerLight;
+};
+inline PaintedColors paintedColors(const QPalette &palette)
+{
+    if (isDark(palette))
+        return {QColor(51, 51, 51), QColor(158, 158, 158), QColor(199, 199, 199), QColor(20, 20, 20), QColor(255, 255, 255, 71),
+                QColor(18, 19, 22), QColor(255, 255, 255, 30), Qt::white, QColor(180, 184, 190), Qt::white,
+                QColor(56, 56, 56), QColor(82, 82, 82)};
+    const QColor W = palette.color(QPalette::Window), T = palette.color(QPalette::WindowText);
+    const QColor graph = palette.color(QPalette::Base);
+    return {mix(W, T, .05), mix(W, T, .45), mix(W, T, .7), mix(W, T, .2), mix(W, T, .3),
+            graph, QColor(0, 0, 0, 30), mix(graph, T, .85), QColor(112, 116, 124), QColor(20, 20, 24),
+            QColor(238, 238, 238), QColor(211, 211, 211)};
+}
 
 // The selection color the desktop asks for (KDE's and GNOME's accent), else the palette's highlight.
 inline QColor accentOf(const QPalette &palette)
@@ -95,6 +122,30 @@ inline QPalette darkPalette(const QColor &accent)
     return p;
 }
 
+// Ubuntu's dark look (Yaru): a 44 gray window, 62 gray popovers, 65 gray buttons and its orange.
+inline QColor ubuntuOrange() { return QColor(203, 67, 20); }
+inline QPalette ubuntuPalette()
+{
+    QPalette p = darkPalette(ubuntuOrange());
+    const QColor window(44, 44, 44), text(229, 229, 229);
+    p.setColor(QPalette::Window, window);
+    p.setColor(QPalette::WindowText, text);
+    p.setColor(QPalette::Base, QColor(36, 36, 36));
+    p.setColor(QPalette::AlternateBase, QColor(50, 50, 50));
+    p.setColor(QPalette::Text, text);
+    p.setColor(QPalette::Button, QColor(65, 65, 65));
+    p.setColor(QPalette::ButtonText, text);
+    p.setColor(QPalette::Light, QColor(85, 85, 85));
+    p.setColor(QPalette::Midlight, QColor(72, 72, 72));
+    p.setColor(QPalette::Mid, QColor(56, 56, 56));
+    p.setColor(QPalette::Dark, QColor(30, 30, 30));
+    p.setColor(QPalette::ToolTipBase, QColor(62, 62, 62));
+    p.setColor(QPalette::ToolTipText, text);
+    p.setColor(QPalette::Link, QColor(242, 130, 90));
+    p.setColor(QPalette::PlaceholderText, QColor(151, 151, 151));
+    return p;
+}
+
 inline QPalette lightPalette(const QColor &accent)
 {
     QPalette p;
@@ -126,7 +177,7 @@ inline QPalette lightPalette(const QColor &accent)
 }
 
 // The stylesheet's colors, worked out from the palette's roles, so one stylesheet serves every scheme.
-inline QHash<QString, QString> tokens(const QPalette &p)
+inline QHash<QString, QString> tokens(const QPalette &p, bool ubuntu = false)
 {
     const bool dark = isDark(p);
     const QColor W = p.color(QPalette::Window), T = p.color(QPalette::WindowText), B = p.color(QPalette::Button);
@@ -179,6 +230,31 @@ inline QHash<QString, QString> tokens(const QPalette &p)
     c[QStringLiteral("pillPressed")] = dark ? QColor(64, 64, 64) : mix(W, T, .15);
     c[QStringLiteral("tabInactive")] = dark ? QColor(45, 45, 45) : mix(W, T, .04);
     c[QStringLiteral("tabInactiveText")] = mix(T, W, dark ? .4 : .38);
+    if (ubuntu) {   // sampled from Ubuntu's own apps
+        c[QStringLiteral("chrome")] = W;
+        c[QStringLiteral("panel")] = QColor(48, 48, 48);
+        c[QStringLiteral("panelAlt")] = QColor(52, 52, 52);
+        c[QStringLiteral("rail")] = QColor(48, 48, 48);
+        c[QStringLiteral("menu")] = QColor(62, 62, 62);
+        c[QStringLiteral("menuHover")] = QColor(81, 81, 81);
+        c[QStringLiteral("menuDisabled")] = QColor(128, 128, 128);   // GNOME's insensitive label: half way to the popover
+        c[QStringLiteral("control")] = QColor(65, 65, 65);
+        c[QStringLiteral("controlHover")] = QColor(75, 75, 75);
+        c[QStringLiteral("controlPressed")] = QColor(88, 88, 88);
+        c[QStringLiteral("controlDisabled")] = QColor(54, 54, 54);
+        c[QStringLiteral("field")] = QColor(58, 58, 58);
+        c[QStringLiteral("pill")] = QColor(65, 65, 65);
+        c[QStringLiteral("pillHover")] = QColor(75, 75, 75);
+        c[QStringLiteral("pillPressed")] = QColor(88, 88, 88);
+        c[QStringLiteral("tabInactive")] = W;
+        c[QStringLiteral("textMuted")] = QColor(151, 151, 151);
+        c[QStringLiteral("accentHover")] = QColor(222, 80, 31);
+        c[QStringLiteral("accentPressed")] = QColor(176, 57, 16);
+        c[QStringLiteral("accentStrong")] = A;
+        c[QStringLiteral("accentStrongHover")] = QColor(222, 80, 31);
+        c[QStringLiteral("accentText")] = QColor(242, 130, 90);
+        c[QStringLiteral("focus")] = QColor(233, 110, 66);
+    }
     c[QStringLiteral("tooltip")] = p.color(QPalette::ToolTipBase);
     c[QStringLiteral("tooltipText")] = p.color(QPalette::ToolTipText);
     QHash<QString, QString> result;
@@ -497,13 +573,63 @@ inline QString editorStyleTemplate()
     )css");
 }
 
+// Ubuntu's shapes on top of the editor's stylesheet: popover menus (12 px corners, a gray hover with 6 px corners, no
+// accent), checked segments and tool buttons in gray like GNOME's toggle buttons, and orange pill-shaped suggested
+// buttons (OK, Save, Create, Done).
+inline QString ubuntuStyleTemplate()
+{
+    return QStringLiteral(R"css(
+        QMenuBar::item { border-radius: 6px; }
+        QMenuBar::item:pressed { background: @menuHover@; color: @textStrong@; }
+        QMenu { background: @menu@; border: 1px solid @menu@; border-radius: 12px; padding: 6px; }
+        QMenu::item { min-height: 24px; padding: 4px 28px 4px 10px; border-radius: 6px; }
+        QMenu::item:selected { background: @menuHover@; color: @textStrong@; }
+        QMenu::item:disabled, QMenu::item:disabled:selected { color: @menuDisabled@; background: transparent; }
+        QMenu::separator { background: @menuHover@; margin: 5px 4px; }
+        QComboBox QAbstractItemView { background: @menu@; border: 1px solid @menu@; border-radius: 8px; padding: 4px; selection-background-color: @menuHover@; selection-color: @textStrong@; }
+        QPushButton, QToolButton, QComboBox, QDoubleSpinBox, QSpinBox, QLineEdit { border-radius: 6px; }
+        QWidget#segmentedControl, QWidget[segmented="true"] { border-radius: 6px; }
+        QWidget#segmentedControl QToolButton:checked,
+        QWidget[segmented="true"] QToolButton:checked,
+        QWidget#transformBar QWidget#segmentedControl QToolButton:checked,
+        QWidget#transformBar QWidget[segmented="true"] QToolButton:checked { background: @controlPressed@; border-right: 1px solid @borderSoft@; color: @textStrong@; }
+        QWidget#segmentedControl QToolButton:checked:hover,
+        QWidget[segmented="true"] QToolButton:checked:hover,
+        QWidget#transformBar QWidget#segmentedControl QToolButton:checked:hover,
+        QWidget#transformBar QWidget[segmented="true"] QToolButton:checked:hover { background: @menuHover@; color: @textStrong@; }
+        QWidget#toolRail QToolButton { border-radius: 8px; }
+        QWidget#toolRail QToolButton:checked { background: @controlPressed@; border-color: transparent; }
+        QWidget#transformBar QToolButton:checked, QToolButton#transformRatioLock:checked { background: @controlPressed@; border-color: transparent; }
+        QListWidget#cameraRawSections::item:selected { background: @controlPressed@; }
+        QTabBar#documentTabs::tab { border-radius: 8px; }
+        QTabBar#documentTabs::tab:selected { background: @pill@; }
+        QDialogButtonBox QPushButton { min-height: 30px; max-height: 30px; border-radius: 15px; padding: 0 16px; }
+        QDialogButtonBox QPushButton[suggested="true"]:enabled,
+        QWidget#messagePanel QPushButton[dialogRole="primary"],
+        QPushButton[primary="true"]:enabled, QPushButton#primaryButton:enabled, QPushButton#textDone:enabled, QPushButton#createCanvas {
+            background: @accent@; border-color: @accent@; color: @onAccent@; font-weight: 600; }
+        QDialogButtonBox QPushButton[suggested="true"]:enabled:hover,
+        QWidget#messagePanel QPushButton[dialogRole="primary"]:hover,
+        QPushButton[primary="true"]:enabled:hover, QPushButton#primaryButton:enabled:hover, QPushButton#textDone:enabled:hover, QPushButton#createCanvas:hover {
+            background: @accentHover@; border-color: @accentHover@; }
+        QDialogButtonBox QPushButton[suggested="true"]:enabled:pressed, QPushButton#createCanvas:pressed { background: @accentPressed@; }
+        QWidget#messagePanel { background: @menu@; border-color: @menu@; border-radius: 14px; }
+        QWidget#messagePanel QPushButton { min-height: 30px; border-radius: 15px; }
+        QPushButton#textDone, QPushButton#textCancel, QPushButton#textEdit { border-radius: 12px; }
+        QWidget#newCanvasPanel QPushButton { border-radius: 16px; }
+        QCheckBox::indicator { border-radius: 4px; }
+        QToolTip { border-radius: 6px; border: 1px solid @menu@; }
+    )css");
+}
+
 // The stylesheet for `palette` and `systemFont`: colors from the palette's roles, every "font-size: Npx" as N/12 of the
 // system font's size in points, the family the system's.
 inline QString editorStyleSheet(const QPalette &palette, const QFont &systemFont)
 {
     const double base = systemFont.pointSizeF() > 0 ? systemFont.pointSizeF() : (systemFont.pixelSize() > 0 ? systemFont.pixelSize() * 0.75 : 10.0);
-    const QString sheet = editorStyleTemplate();
-    const QHash<QString, QString> colors = theme::tokens(palette);
+    const bool ubuntu = qApp && qApp->property("editorThemeMode").toString() == QLatin1String("ubuntu");
+    const QString sheet = editorStyleTemplate() + (ubuntu ? ubuntuStyleTemplate() : QString());
+    const QHash<QString, QString> colors = theme::tokens(palette, ubuntu);
     static const QRegularExpression token(QStringLiteral("@([A-Za-z]+)@"));
     static const QRegularExpression size(QStringLiteral("font-size:\\s*(\\d+(?:\\.\\d+)?)px"));
     QString colored;
@@ -544,11 +670,12 @@ inline void applyThemeMode(QApplication &application, ThemeMode mode)
     application.setProperty("editorThemeMode", themeModeKey(mode));
     const QColor accent = theme::systemAccent().isValid() ? theme::systemAccent() : QColor(45, 112, 202);
 #if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
-    QGuiApplication::styleHints()->setColorScheme(mode == ThemeMode::Dark ? Qt::ColorScheme::Dark
+    QGuiApplication::styleHints()->setColorScheme(mode == ThemeMode::Dark || mode == ThemeMode::Ubuntu ? Qt::ColorScheme::Dark
         : mode == ThemeMode::Light ? Qt::ColorScheme::Light : Qt::ColorScheme::Unknown);
 #endif
     // System: an empty palette resolves to the desktop's own, and keeps following it; otherwise the editor's.
     if (mode == ThemeMode::System) application.setPalette(QPalette());
+    else if (mode == ThemeMode::Ubuntu) application.setPalette(theme::ubuntuPalette());
     else application.setPalette(mode == ThemeMode::Light ? theme::lightPalette(accent) : theme::darkPalette(accent));
     application.setStyleSheet(editorStyleSheet(application.palette(), application.font()));
     applying = false;
@@ -590,6 +717,20 @@ public:
     using QObject::QObject;
     static constexpr int titleBarButtons = 120;   // close, maximize and minimize, and their margins, on either side
     static constexpr int minimumWidth = 340;
+    static void markSuggested(QWidget *dialog)
+    {
+        for (auto *box : dialog->findChildren<QDialogButtonBox *>()) {
+            bool marked = false;
+            for (QAbstractButton *button : box->buttons()) {
+                const QDialogButtonBox::ButtonRole role = box->buttonRole(button);
+                const bool suggested = !marked && (role == QDialogButtonBox::AcceptRole || role == QDialogButtonBox::YesRole);
+                marked = marked || suggested;
+                if (button->property("suggested").toBool() == suggested) continue;
+                button->setProperty("suggested", suggested);
+                button->style()->unpolish(button); button->style()->polish(button);
+            }
+        }
+    }
     static int widthFor(const QString &title)
     {
         QFont font = QApplication::font(); font.setBold(true);
@@ -599,6 +740,9 @@ public:
     {
         if (event->type() == QEvent::Show) {
             auto *dialog = qobject_cast<QDialog *>(watched);
+            // The button that accepts a dialog (OK, Save, Apply...) is its suggested action, which the Ubuntu look
+            // paints orange; the first one per box, so a dialog has a single suggested button.
+            if (dialog) markSuggested(dialog);
             // Popup and ToolTip are window types, not single bits: they are compared, not masked.
             const Qt::WindowType type = dialog ? dialog->windowType() : Qt::Widget;
             if (dialog && dialog->isWindow() && type != Qt::Popup && type != Qt::ToolTip && type != Qt::SplashScreen

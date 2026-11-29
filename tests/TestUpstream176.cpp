@@ -3,6 +3,7 @@
 #include "io/ProjectReader.h"
 #include "io/ProjectWriter.h"
 #include "rendering/LayerRenderer.h"
+#include "ui/CanvasRulerWidget.h"
 #include "ui/CanvasWidget.h"
 #include "ui/EditorStyle.h"
 #include "ui/GifTimeline.h"
@@ -13,6 +14,7 @@
 
 #include <QtTest>
 #include <QAbstractItemView>
+#include <QAction>
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -456,6 +458,41 @@ private slots:
         panel.show(); QCoreApplication::processEvents();
         QCOMPARE(panel.width(), 120);
         dialog.close(); panel.close();
+    }
+
+    // Painted parts the stylesheet cannot reach follow the scheme: the rulers and the checkerboard behind layer
+    // thumbnails are dark in Dark and light in Light, and switching back restores the dark ones.
+    void rulersAndThumbnailsFollowTheTheme()
+    {
+        MainWindow window; window.resize(1000, 700); window.show(); QCoreApplication::processEvents();
+        EditorSession &session = window.session();
+        session.createDocument(400, 300, true);
+        QImage half(200, 300, QImage::Format_ARGB32_Premultiplied); half.fill(Qt::transparent);
+        session.insertImage(half, QStringLiteral("Half"));
+        window.syncDocumentViews();
+        auto *rulers = window.findChild<QAction *>(QStringLiteral("commandShowRulers"));
+        QVERIFY(rulers);
+        if (!session.showsRulers()) rulers->trigger();
+        QCoreApplication::processEvents();
+        QAbstractItemView *layers = nullptr;
+        for (auto *view : window.findChildren<QAbstractItemView *>())
+            if (view->model() && QByteArray(view->model()->metaObject()->className()) == "compositor::LayerListModel") layers = view;
+        QVERIFY(layers);
+        const auto lightness = [](const QImage &image, QPoint at) { return QColor(image.pixel(at)).lightnessF(); };
+        for (ThemeMode mode : {ThemeMode::Light, ThemeMode::Dark}) {
+            applyEditorTheme(*qApp, mode);
+            QCoreApplication::processEvents();
+            const bool light = mode == ThemeMode::Light;
+            const QImage ruler = window.horizontalRuler()->grab().toImage();
+            const QImage corner = window.rulerCorner()->grab().toImage();
+            QVERIFY2(light == (lightness(ruler, {2, 2}) > .5), qPrintable(QColor(ruler.pixel(2, 2)).name()));
+            QVERIFY2(light == (lightness(corner, {1, 1}) > .5), qPrintable(QColor(corner.pixel(1, 1)).name()));
+            const QIcon icon = qvariant_cast<QIcon>(layers->model()->index(0, 0).data(Qt::DecorationRole));
+            const QImage thumbnail = icon.pixmap(36, 36).toImage();
+            QVERIFY(!thumbnail.isNull());
+            const QPoint empty(thumbnail.width() - 3, thumbnail.height() / 2);   // the layer's transparent half
+            QVERIFY2(light == (lightness(thumbnail, empty) > .5), qPrintable(QColor(thumbnail.pixel(empty)).name()));
+        }
     }
 
     void toolbarPillsInMacOrder()

@@ -1,6 +1,8 @@
 #include "ui/LayerListModel.h"
+#include "ui/EditorStyle.h"
 #include "rendering/DeepImage.h"
 
+#include <QApplication>
 #include <QIcon>
 #include <QMimeData>
 #include <QPainter>
@@ -35,10 +37,11 @@ static void placeThumbnail(QPainter &painter, const QImage &image, const LayerTr
 static QImage layerThumbnail(const Layer &layer, const QSize &canvas)
 {
     const QSize size = thumbnailSize(canvas);
-    QImage result(size, QImage::Format_ARGB32_Premultiplied); result.fill(QColor(56, 56, 56));
+    const theme::PaintedColors colors = theme::paintedColors(QApplication::palette());
+    QImage result(size, QImage::Format_ARGB32_Premultiplied); result.fill(colors.checkerDark);
     QPainter painter(&result);
     constexpr int tile = 3;
-    painter.setPen(Qt::NoPen); painter.setBrush(QColor(82, 82, 82));
+    painter.setPen(Qt::NoPen); painter.setBrush(colors.checkerLight);
     for (int y = 0; y < size.height(); y += tile) for (int x = 0; x < size.width(); x += tile)
         if (((x / tile) + (y / tile)) % 2 == 0) painter.drawRect(x, y, tile, tile);
     placeThumbnail(painter, layer.image, layer.transform, canvas, size);
