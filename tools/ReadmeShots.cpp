@@ -1,5 +1,9 @@
 // Developer tool: renders the README's screenshots from the real editor, offscreen.
 //   readme_shots <output-dir> <forest-photo> <leaf-photo> [movie]
+//   readme_shots <output-dir> --0.9.3 <aurora-photo>
+// 0.9.3's: fill-effect.jpg (outlined, glowing text made with Fill at 0% over mizuno-as's "Big Dipper", an Ubuntu
+// wallpaper, CC BY-SA 4.0, with the Effects panel on Fill) and mcp-settings.jpg (a pen and pencil sketch drawn through
+// MCP's brush_stroke, with Settings › General showing MCP control).
 // The README uses mendhak's "Bluebells Suspended In Time" and "Red Acer" from the Ubuntu wallpapers (CC BY-SA 4.0,
 // /usr/share/backgrounds). Writes volumetric-light.jpg (the editor with the Volumetric Light panel), new-filters.jpg
 // (Volumetric Light and Rim Light before and after) and, given a movie, movie-layers.jpg (the movie scrubbed on the
@@ -11,6 +15,11 @@
 #include "ui/EditorStyle.h"
 #include "ui/MainWindow.h"
 
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QToolButton>
+#include <cmath>
+
 #include <QAction>
 #include <QApplication>
 #include <QDialog>
@@ -19,6 +28,7 @@
 #include <QMenu>
 #include <QPainter>
 #include <QPushButton>
+#include <QSettings>
 #include <QSlider>
 #include <QTest>
 #include <QTimer>
@@ -73,6 +83,89 @@ int main(int argc, char **argv)
     QApplication app(argc, argv);
     compositor::applyEditorTheme(app, compositor::themeModeFromKey(QStringLiteral("dark")));
     QApplication::setOrganizationName(QStringLiteral("readme-shots"));
+    if (argc == 4 && QString::fromLocal8Bit(argv[2]) == QLatin1String("--0.9.3")) {
+        const QString out = QString::fromLocal8Bit(argv[1]);
+        QDir().mkpath(out);
+        const QString auroraPath = QString::fromLocal8Bit(argv[3]);
+        // 4. Fill at 0% under a stroke and an outer glow: only the effects show.
+        {
+            MainWindow window;
+            window.resize(1866, 1000);
+            window.show();
+            if (!window.importImageFiles({auroraPath})) { std::fprintf(stderr, "could not read the photo\n"); return 1; }
+            EditorSession &s = window.session();
+            TextStyle style; style.content = QStringLiteral("NORTHERN LIGHTS"); style.fontName = QStringLiteral("Ubuntu"); style.fontSize = 330;
+            style.red = style.green = style.blue = 1.0;
+            s.addText(style, QRectF(QPointF(330, 1560), QSizeF(0, 0)), true, false, false, false);
+            const QUuid text = *s.document()->activeLayerId;
+            LayerEffects effects;
+            effects.stroke = StrokeEffect(); effects.stroke->size = 6; effects.stroke->red = .85; effects.stroke->green = 1; effects.stroke->blue = .9;
+            effects.outerGlow = OuterGlowEffect(); effects.outerGlow->size = 60; effects.outerGlow->red = .35; effects.outerGlow->green = 1;
+            effects.outerGlow->blue = .6; effects.outerGlow->opacity = .8;
+            s.setLayerEffects(text, effects);
+            window.syncDocumentViews();
+            QTest::qWait(800);
+            QTimer::singleShot(600, &window, [&] {
+                QTest::qWait(2500);
+                composite(window).save(QDir(out).filePath(QStringLiteral("fill-effect.jpg")), "JPG", 90);
+                for (QWidget *w : QApplication::topLevelWidgets()) if (auto *d = qobject_cast<QDialog *>(w); d && d->isVisible()) d->reject();
+            });
+            auto *add = window.findChild<QToolButton *>(QStringLiteral("addEffectButton"));
+            QAction *fill = nullptr;
+            if (add && add->menu()) for (QAction *a : add->menu()->actions()) if (a->text().remove(QLatin1Char('&')).startsWith(QStringLiteral("Fill"))) fill = a;
+            if (!fill) { std::fprintf(stderr, "no Fill effect action\n"); return 2; }
+            fill->trigger();
+            window.session().markSaved();
+        }
+        // 5. A sketch drawn through MCP (pencil hills, a pen sun and birds), and Settings › General.
+        {
+            QSettings().setValue(QStringLiteral("mcp/access"), QStringLiteral("allowed"));
+            MainWindow window;
+            window.resize(1866, 1000);
+            window.show();
+            const auto call = [&](const QString &name, const QJsonObject &args) {
+                return window.mcpPerform(QJsonObject{{QStringLiteral("action"), name}, {QStringLiteral("arguments"), args}}).value(QStringLiteral("result")).toObject();
+            };
+            const QString id = call(QStringLiteral("new_project"), {{QStringLiteral("width"), 1600}, {QStringLiteral("height"), 1000}}).value(QStringLiteral("id")).toString();
+            call(QStringLiteral("add_shape"), {{QStringLiteral("project_id"), id}, {QStringLiteral("kind"), QStringLiteral("rectangle")}, {QStringLiteral("x"), 0}, {QStringLiteral("y"), 0},
+                                               {QStringLiteral("width"), 1600}, {QStringLiteral("height"), 1000}, {QStringLiteral("color"), QStringLiteral("#f4efe6")}});
+            call(QStringLiteral("add_layer"), {{QStringLiteral("project_id"), id}, {QStringLiteral("name"), QStringLiteral("Sketch")}});
+            const auto stroke = [&](const char *brush, double diameter, const char *color, const QVector<QPointF> &points) {
+                QJsonArray list;
+                for (const QPointF &p : points) list.append(QJsonObject{{QStringLiteral("x"), p.x()}, {QStringLiteral("y"), p.y()}});
+                call(QStringLiteral("brush_stroke"), {{QStringLiteral("project_id"), id}, {QStringLiteral("points"), list}, {QStringLiteral("diameter"), diameter},
+                                                      {QStringLiteral("hardness"), 1}, {QStringLiteral("opacity"), 1}, {QStringLiteral("color"), QString::fromLatin1(color)},
+                                                      {QStringLiteral("brush"), QString::fromLatin1(brush)}});
+            };
+            for (int band = 0; band < 3; ++band) {
+                QVector<QPointF> hill;
+                for (int x = 80; x <= 1520; x += 20) hill.push_back(QPointF(x, 700 + band * 70 + 60 * std::sin(x / (180.0 + band * 40) + band)));
+                stroke("pencil", 10, band == 0 ? "#5a6b4f" : band == 1 ? "#43523b" : "#2f3a29", hill);
+            }
+            QVector<QPointF> sun;
+            for (int a = 0; a <= 64; ++a) sun.push_back(QPointF(330 + 110 * std::cos(a * M_PI / 32), 330 + 110 * std::sin(a * M_PI / 32)));
+            stroke("pen", 9, "#d9682b", sun);
+            for (int b = 0; b < 4; ++b) {
+                const QPointF c(640 + b * 100, 300 + (b % 2) * 60);
+                stroke("pen", 6, "#262626", {c + QPointF(-40, 0), c + QPointF(-20, -16), c, c + QPointF(20, -16), c + QPointF(40, 0)});
+            }
+            window.syncDocumentViews();
+            QTest::qWait(800);
+            QTimer::singleShot(600, &window, [&] {
+                QTest::qWait(600);
+                // Settings off to the right, leaving the sketch in view.
+                for (QWidget *w : QApplication::topLevelWidgets())
+                    if (w->objectName() == QLatin1String("settingsWindow")) w->move(window.geometry().topLeft() + QPoint(1000, 150));
+                QTest::qWait(200);
+                composite(window).save(QDir(out).filePath(QStringLiteral("mcp-settings.jpg")), "JPG", 90);
+                for (QWidget *w : QApplication::topLevelWidgets()) if (auto *d = qobject_cast<QDialog *>(w); d && d->isVisible()) d->reject();
+            });
+            window.showSettings(0);
+            window.session().markSaved();
+            QSettings().remove(QStringLiteral("mcp/access"));
+        }
+        return 0;
+    }
     if (argc < 4) { std::fprintf(stderr, "usage: readme_shots <output-dir> <forest-photo> <leaf-photo> [movie]\n"); return 1; }
     const QString out = QString::fromLocal8Bit(argv[1]), forestPath = QString::fromLocal8Bit(argv[2]), leafPath = QString::fromLocal8Bit(argv[3]);
     const QString moviePath = argc > 4 ? QString::fromLocal8Bit(argv[4]) : QString();

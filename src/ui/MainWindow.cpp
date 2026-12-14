@@ -36,6 +36,7 @@
 #include "ui/CanvasRulerWidget.h"
 #include "ui/TrimDialog.h"
 #include "ui/NumericScrub.h"
+#include "ui/PanelUndo.h"
 #include "ui/ShortcutManager.h"
 #include "ui/EditorStyle.h"
 #include "ui/KeyboardShortcutsDialog.h"
@@ -402,6 +403,9 @@ int runFloatingDialog(QDialog &dialog)
         for (const QString &name : {QStringLiteral("tabBar"), QStringLiteral("transformBar"), QStringLiteral("toolRail"), QStringLiteral("inspector")}) if (QWidget *widget = window->findChild<QWidget *>(name)) { widgetStates.push_back(qMakePair(widget, widget->isEnabled())); widget->setEnabled(false); }
     }
     dialog.setWindowModality(Qt::NonModal);
+    // A filter's panel has its own undo of its settings (mac d220042); panels whose settings aren't all fields, or that
+    // macOS leaves out (Curves, Levels, Color Range, Layer Effects), say so.
+    if (!dialog.property("noPanelUndo").toBool()) PanelUndo::attach(dialog);
     // Edit panels share one position: each opens where the last was left, keeping its top corner on the side it was
     // moved toward, and the first opens centered on the canvas's right edge, where the layers panel begins, centered
     // top to bottom, so the picture's middle stays in view (mac a62490d, 3717575). The same width for all of them, so
@@ -651,15 +655,30 @@ public:
         if (event->type() != QEvent::KeyPress) return false;
         auto *key = static_cast<QKeyEvent *>(event);
         auto *box = qobject_cast<QAbstractSpinBox *>(watched);
+        // Installed on the application, it sees the key on the box's own line edit first.
+        if (!box && watched && qobject_cast<QLineEdit *>(watched)) box = qobject_cast<QAbstractSpinBox *>(watched->parent());
         if (!box || key->modifiers() != Qt::ShiftModifier || (key->key() != Qt::Key_Up && key->key() != Qt::Key_Down)) return false;
         box->stepBy(key->key() == Qt::Key_Up ? 10 : -10);
         return true;
     }
 };
-void stepsWithShift(QAbstractSpinBox *box)
+ShiftStepFilter *shiftStepFilter()
 {
     static ShiftStepFilter *filter = new ShiftStepFilter(qApp);
-    box->installEventFilter(filter);
+    return filter;
+}
+void stepsWithShift(QAbstractSpinBox *box)
+{
+    box->installEventFilter(shiftStepFilter());
+}
+
+// What Up and Down add in a field over a range: 1, unless that would cross a narrow range in a few presses (Gamma, an
+// offset), then a tenth or a hundredth (mac 675efd1 ArrowStep), and never finer than the field shows.
+double arrowStep(const QDoubleSpinBox *field)
+{
+    const double span = field->maximum() - field->minimum();
+    const double step = span >= 10 ? 1 : span > 1 ? .1 : .01;
+    return std::max(step, field->decimals() > 0 ? std::pow(10.0, -field->decimals()) : 1.0);
 }
 
 ScrubLabel *addScrubRow(QFormLayout *form, const QString &text, QDoubleSpinBox *field, bool logarithmic = false, bool includeSlider = true)
@@ -667,7 +686,9 @@ ScrubLabel *addScrubRow(QFormLayout *form, const QString &text, QDoubleSpinBox *
     stepsWithShift(field);
     const double sens = field->decimals() > 0 ? std::pow(10.0, -field->decimals()) : 1.0;
     const double stepVal = sens;
-    field->setSingleStep(sens);
+    // Up and Down step it by 1, or less where the range is narrow, Shift by ten of those (mac 675efd1); a drag on the
+    // label still moves it by its last digit.
+    field->setSingleStep(arrowStep(field));
     auto *label = new ScrubLabel(text, field, sens, stepVal, form->parentWidget());
     if (!field->objectName().isEmpty()) {
         label->setObjectName(field->objectName() + QStringLiteral("Label"));
@@ -753,6 +774,11 @@ public:
     std::function<void()> changed;
     std::function<void(int)> selectionChanged;
     [[nodiscard]] int selectedIndex() const { return selected_; }
+    // The untouched diagonal, from black to white.
+    static bool isStraight(const QVector<CurvePoint> &points)
+    {
+        return points.size() == 2 && points[0].x == 0 && points[0].y == 0 && points[1].x == 255 && points[1].y == 255;
+    }
     void clearSelection() { selected_ = dragging_ = -1; update(); if (selectionChanged) selectionChanged(-1); }
     void selectIndex(int index) { selected_ = index; update(); if (selectionChanged) selectionChanged(index); }
 
@@ -766,12 +792,42 @@ protected:
         for (int i = 0; i <= 4; ++i) { const double fraction = i / 4.0; painter.drawLine(QPointF(fraction * width(), 0), QPointF(fraction * width(), height())); painter.drawLine(QPointF(0, fraction * height()), QPointF(width(), fraction * height())); }
         if (!settings) return;
         const int channel = std::clamp(settings->channel, 0, 3);
-        QPainterPath path;
-        for (int x = 0; x <= 255; ++x) { const QPointF point(x / 255.0 * width(), (1 - settings->value(x, channel) / 255.0) * height()); if (!x) path.moveTo(point); else path.lineTo(point); }
-        painter.setPen(QPen(colors.graphLine, 2)); painter.setBrush(Qt::NoBrush); painter.drawPath(path);
+        const bool light = !theme::isDark(palette());
+        // Each channel's curve color: RGB in white (dark ink in Light), then red, green and blue, deeper in Light to
+        // stand out on its paler graph (mac 37ff76d, 89b1fad).
+        const std::array<QColor, 4> curveColors = light
+            ? std::array<QColor, 4>{QColor::fromRgbF(.15f, .15f, .15f), QColor::fromRgbF(.84f, .16f, .13f), QColor::fromRgbF(.1f, .55f, .2f), QColor::fromRgbF(.15f, .4f, .9f)}
+            : std::array<QColor, 4>{QColor(Qt::white), QColor::fromRgbF(1, .27f, .23f), QColor::fromRgbF(.2f, .85f, .3f), QColor::fromRgbF(.3f, .55f, 1)};
+        if (channel > 0) {
+            // A color channel's graph runs from its color, top left, to its opposite, bottom right, as in Photoshop:
+            // raising the curve adds the color and lowering it adds the opposite. Dark, so the curve and grid stay
+            // clear; in Light, pale tints under a darker grid.
+            const auto tone = [light](const std::array<double, 3> &c) {
+                return light ? QColor::fromRgbF(float(.73 + c[0] * .19), float(.73 + c[1] * .19), float(.73 + c[2] * .19))
+                             : QColor::fromRgbF(float(c[0] * .32), float(c[1] * .27), float(c[2] * .36));
+            };
+            std::array<double, 3> color{0, 0, 0}, opposite{1, 1, 1};
+            color[size_t(channel - 1)] = 1; opposite[size_t(channel - 1)] = 0;
+            QLinearGradient wash(QPointF(0, 0), QPointF(width(), height()));
+            wash.setColorAt(0, tone(color)); wash.setColorAt(1, tone(opposite));
+            painter.fillRect(rect(), wash);
+            painter.setPen(QPen(light ? QColor(0, 0, 0, 26) : QColor(255, 255, 255, 31), 1));
+            for (int i = 0; i <= 4; ++i) { const double fraction = i / 4.0; painter.drawLine(QPointF(fraction * width(), 0), QPointF(fraction * width(), height())); painter.drawLine(QPointF(0, fraction * height()), QPointF(width(), fraction * height())); }
+        }
+        const auto curvePath = [&](int c) {
+            QPainterPath path;
+            for (int x = 0; x <= 255; ++x) { const QPointF point(x / 255.0 * width(), (1 - settings->value(x, c) / 255.0) * height()); if (!x) path.moveTo(point); else path.lineTo(point); }
+            return path;
+        };
+        painter.setBrush(Qt::NoBrush);
+        // On RGB, each color channel that's been changed shows behind it in its own color, as in Photoshop.
+        if (channel == 0)
+            for (int c = 1; c <= 3; ++c)
+                if (!isStraight(settings->channels[size_t(c)])) { painter.setPen(QPen(curveColors[size_t(c)], 1.5)); painter.drawPath(curvePath(c)); }
+        painter.setPen(QPen(curveColors[size_t(channel)], 2)); painter.drawPath(curvePath(channel));
         const auto &curve = settings->channels[size_t(channel)];
-        painter.setPen(QPen(QColor(25, 25, 25), 1));
-        for (int i = 0; i < curve.size(); ++i) { const QPointF point(curve[i].x / 255.0 * width(), (1 - curve[i].y / 255.0) * height()); painter.setBrush(i == selected_ ? palette().color(QPalette::Highlight) : Qt::white); painter.drawEllipse(point, 4, 4); }
+        painter.setPen(QPen(light ? QColor(0, 0, 0, 90) : QColor(25, 25, 25), 1));
+        for (int i = 0; i < curve.size(); ++i) { const QPointF point(curve[i].x / 255.0 * width(), (1 - curve[i].y / 255.0) * height()); painter.setBrush(i == selected_ ? palette().color(QPalette::Highlight) : curveColors[size_t(channel)]); painter.drawEllipse(point, 4, 4); }
     }
     void mousePressEvent(QMouseEvent *event) override
     {
@@ -822,6 +878,8 @@ protected:
         const int selected = std::clamp(channel(), 0, 3); const auto &bins = (*histogram)[size_t(selected)]; double peak = 0; for (double value : bins) peak = std::max(peak, value); if (peak <= 0) return;
         const QColor colors[] = {palette.graphLuminance, QColor(230, 70, 70), QColor(70, 210, 100), QColor(70, 130, 235)}; painter.setPen(Qt::NoPen); painter.setBrush(colors[selected]);
         for (int x = 0; x < 256; ++x) { const double height = std::clamp(bins[size_t(x)] / peak, 0.0, 1.0) * this->height(); painter.drawRect(QRectF(x * width() / 256.0, this->height() - height, width() / 256.0 + .5, height)); }
+        // In Light, an edge, so the faint well doesn't fade into the panel (mac 89b1fad).
+        if (!theme::isDark(this->palette())) { painter.setPen(QPen(QColor(0, 0, 0, 36), 1)); painter.setBrush(Qt::NoBrush); painter.drawRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5)); }
     }
 };
 
@@ -838,7 +896,7 @@ protected:
         if (output_) { QLinearGradient gradient(0, 0, width(), 0); gradient.setColorAt(0, Qt::black); gradient.setColorAt(1, Qt::white); painter.fillRect(QRect(0, 0, width(), 14), gradient); }
         const LevelRange &range = settings->ranges[size_t(std::clamp(channel(), 0, 3))]; const double gammaPosition = range.black + (range.white - range.black) * std::pow(.5, range.gamma);
         const std::array<double,3> input{range.black, gammaPosition, range.white}; const std::array<double,2> output{range.outputBlack, range.outputWhite}; const int count = output_ ? 2 : 3;
-        for (int i = 0; i < count; ++i) { const double value = output_ ? output[size_t(i)] : input[size_t(i)]; const double x = value / 255.0 * width(); const double top = output_ ? 17 : 2; QPolygonF triangle; triangle << QPointF(x, top) << QPointF(x - 6, top + 11) << QPointF(x + 6, top + 11); painter.setPen(QPen(QColor(120, 120, 120), 1)); painter.setBrush(i == 0 ? Qt::black : i + 1 == count ? Qt::white : QColor(130, 130, 130)); painter.drawPolygon(triangle); }
+        for (int i = 0; i < count; ++i) { const double value = output_ ? output[size_t(i)] : input[size_t(i)]; const double x = value / 255.0 * width(); const double top = output_ ? 17 : 2; QPolygonF triangle; triangle << QPointF(x, top) << QPointF(x - 6, top + 11) << QPointF(x + 6, top + 11); painter.setPen(QPen(!theme::isDark(palette()) && i + 1 == count ? QColor(140, 140, 140) : QColor(120, 120, 120), 1)); painter.setBrush(i == 0 ? Qt::black : i + 1 == count ? Qt::white : QColor(130, 130, 130)); painter.drawPolygon(triangle); }
     }
     void mousePressEvent(QMouseEvent *event) override
     {
@@ -1285,6 +1343,8 @@ MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
 {
     initCompositorResources();
+    // Up and Down step every numeric field, Shift by ten (mac 76dca78): every panel's, not only those that asked.
+    qApp->installEventFilter(shiftStepFilter());
     setAcceptDrops(true);
     // Small enough for a 1366 x 768 laptop at 150% (about 910 x 512 points once the panels are in); the tool rail
     // scrolls and the panels shrink below that.
@@ -1387,6 +1447,10 @@ MainWindow::MainWindow(QWidget *parent)
     drawFromCenter->setVisible(false); drawFromCenter->setToolTip(tr("Draw out from the point pressed (the same as holding Alt; Alt does the other)"));
     auto *healingMode = new SegmentedControl({tr("Content-Aware"), tr("Create Texture"), tr("Proximity Match")}, transformBar); healingMode->setVisible(false);
     auto *brushMode = new SegmentedControl({tr("Paint"), tr("Erase")}, transformBar); brushMode->setVisible(false);
+    // After Paint and Erase, which Tab switches: the tip serves both (mac 70d61be).
+    auto *brushKind = new QComboBox(transformBar); brushKind->setObjectName(QStringLiteral("brushKind")); brushKind->setVisible(false);
+    brushKind->addItem(tr("Airbrush")); brushKind->addItem(tr("Pen")); brushKind->addItem(tr("Pencil"));
+    brushKind->setToolTip(tr("The Airbrush is soft, with Hardness to firm it up. The Pen lays smooth ink that tapers; the Pencil lays graphite that builds up on the paper’s grain"));
     shapeRadiusField_ = numberField(transformBar, QStringLiteral("Radius"), 5000, &shapeRadiusLabel_, 1.0); shapeRadiusField_->setObjectName(QStringLiteral("shapeRadius")); shapeRadiusField_->setRange(0, 5000); shapeRadiusField_->setVisible(false);
     shapeRadiusLabel_->setObjectName(QStringLiteral("shapeRadiusLabel")); shapeRadiusLabel_->setVisible(false); shapeRadiusLabel_->setToolTip(tr("Corner Radius"));
     auto *shapeRadius = shapeRadiusField_;
@@ -1613,7 +1677,7 @@ MainWindow::MainWindow(QWidget *parent)
     transformLayout->addGroup({scaleField_, rotationLabel_, rotationField_});
     transformLayout->addGroup({flipGroup, alignButton_});
     transformLayout->addGroup({sampling_});
-    transformLayout->addGroup({brushMode, smearMode, healingMode, cropRatio});
+    transformLayout->addGroup({brushMode, brushKind, smearMode, healingMode, cropRatio});
     transformLayout->addGroup({shapeKind});
     transformLayout->addGroup({shapeFillLabel_, shapeFillSwatch_, shapeStrokeLabel_, shapeStrokeSwatch_, shapeStrokeWidthLabel_, shapeStrokeWidthField_});
     transformLayout->addGroup({shapeRadiusLabel_, shapeRadiusField_, smoothCorners, shapeLineWidthLabel_, shapeLineWidthField_, lineStyle, lineCap});
@@ -1773,12 +1837,30 @@ MainWindow::MainWindow(QWidget *parent)
 
     canvas_ = new CanvasWidget(workspace);
     canvas_->setEditorSession(&session_);
-    const auto refreshPen = [this, pressureSize, pressureOpacity] {
-        const bool show = canvas_->property("penSeen").toBool() && (canvas_->tool() == CanvasWidget::Tool::Brush || canvas_->tool() == CanvasWidget::Tool::Eraser);
+    // The pen-pressure toggles, Hardness and Anti-alias are the Airbrush's: the Pen and Pencil have edges, and ways
+    // of taking a pen's pressure, of their own (mac BrushControls).
+    const auto refreshPen = [this, pressureSize, pressureOpacity, brushKind, brushAntialias] {
+        const bool painting = canvas_->tool() == CanvasWidget::Tool::Brush || canvas_->tool() == CanvasWidget::Tool::Eraser;
+        const bool airbrush = brushKind->currentIndex() == 0;
+        const bool show = canvas_->property("penSeen").toBool() && painting && airbrush;
         pressureSize->setVisible(show); pressureOpacity->setVisible(show);
+        brushKind->setVisible(painting);
+        brushAntialias->setVisible(painting && airbrush);
+        const bool hardness = brushSizeField_->isVisible() && (!painting || airbrush);
+        brushHardnessLabel_->setVisible(hardness); brushHardnessField_->setVisible(hardness);
+        canvas_->setBrushTip(painting && !airbrush ? 1.0 : brushHardness_, brushOpacity_);
+        canvas_->setHardnessRing(painting && !airbrush ? 1.0 : brushHardness_);
     };
     connect(canvas_, &CanvasWidget::penUsed, this, [this, refreshPen] { canvas_->setProperty("penSeen", true); refreshPen(); });
     connect(canvas_, &CanvasWidget::toolChanged, this, refreshPen);
+    connect(brushKind, &QComboBox::currentIndexChanged, this, [this, refreshPen](int index) {
+        const int previous = int(session_.brushKind);
+        if (previous == index) { refreshPen(); return; }
+        brushKindSizes_[previous] = brushDiameter_;
+        session_.brushKind = EditorSession::BrushKind(index);
+        if (brushKindSizes_.contains(index)) brushSizeField_->setValue(brushKindSizes_.value(index));
+        refreshPen();
+    });
     // Auto Select, the transform box and the pixel grid are the person's, not the project's: remembered across launches
     // (mac ToolDefaults).
     autoSelect->setChecked(ToolDefaults::boolean(QStringLiteral("autoSelect"), false));
@@ -1964,10 +2046,13 @@ MainWindow::MainWindow(QWidget *parent)
         const bool selection = tool == CanvasWidget::Tool::Marquee || tool == CanvasWidget::Tool::Lasso || tool == CanvasWidget::Tool::Wand;
         for (QWidget *control : moveControls) control->setVisible(move);
         brushSizeLabel_->setVisible(brush); brushSizeField_->setVisible(brush);
-        brushHardnessLabel_->setVisible(brush); brushHardnessField_->setVisible(brush);
+        const bool shapedTip = (tool == CanvasWidget::Tool::Brush || tool == CanvasWidget::Tool::Eraser)
+            && session_.brushKind != EditorSession::BrushKind::Airbrush;
+        brushHardnessLabel_->setVisible(brush && !shapedTip); brushHardnessField_->setVisible(brush && !shapedTip);
+        if (auto *kind = findChild<QComboBox *>(QStringLiteral("brushKind"))) kind->setVisible(tool == CanvasWidget::Tool::Brush || tool == CanvasWidget::Tool::Eraser);
         if (auto *antialias = findChild<QCheckBox *>(QStringLiteral("brushAntialias"))) {
             const bool painting = tool == CanvasWidget::Tool::Brush || tool == CanvasWidget::Tool::Eraser;
-            antialias->setVisible(painting);
+            antialias->setVisible(painting && !shapedTip);
             brushHardnessField_->setEnabled(!painting || antialias->isChecked()); brushHardnessLabel_->setEnabled(!painting || antialias->isChecked());
         }
         brushOpacityLabel_->setVisible(brush); brushOpacityField_->setVisible(brush);
@@ -2323,14 +2408,13 @@ MainWindow::MainWindow(QWidget *parent)
     addEffect->setAccessibleName(tr("Layer effects"));
     addEffect->setPopupMode(QToolButton::InstantPopup);
     auto *effectsMenu = new QMenu(addEffect);
-    for (LayerEffectKind kind : {LayerEffectKind::Stroke, LayerEffectKind::DropShadow, LayerEffectKind::ColorOverlay,
+    for (LayerEffectKind kind : {LayerEffectKind::Fill, LayerEffectKind::Stroke, LayerEffectKind::DropShadow, LayerEffectKind::ColorOverlay,
                                  LayerEffectKind::InnerShadow, LayerEffectKind::OuterGlow, LayerEffectKind::InnerGlow}) {
         auto *action = effectsMenu->addAction(layerEffectKindToString(kind) + QStringLiteral("…"));
         connect(action, &QAction::triggered, this, [this, kind]() {
             if (!document_ || !document_->activeLayerId || !session_.canEditEffects()) return;
             const QUuid target = *document_->activeLayerId;
-            session_.addLayerEffect(target, kind);
-            layerEffectsDialog(target, kind);
+            layerEffectsDialog(target, kind, true);
         });
     }
     addEffect->setMenu(effectsMenu);
@@ -2782,13 +2866,13 @@ MainWindow::MainWindow(QWidget *parent)
         if (movieTimeline_) movieTimeline_->stop();
         session_.setViewportZoom(canvas_->zoom());
         session_.setBrushSmoothing(brushSmoothing_);
-        session_.setPenInput(canvas_->usingPen() ? canvas_->penPressure() : 1, canvas_->usingPen() && findChild<QCheckBox *>("penSize")->isChecked(), canvas_->usingPen() && findChild<QCheckBox *>("penOpacity")->isChecked());
+        session_.setPenInput(canvas_->usingPen() ? canvas_->penPressure() : 1, canvas_->usingPen() && findChild<QCheckBox *>("penSize")->isChecked(), canvas_->usingPen() && findChild<QCheckBox *>("penOpacity")->isChecked(), canvas_->usingPen());
         session_.brushAntialiased = findChild<QCheckBox *>(QStringLiteral("brushAntialias"))->isChecked();
         session_.beginBrushStroke(point, session_.paletteColor(false), brushDiameter_, brushHardness_, brushOpacity_, erasing);
         canvas_->invalidateDocument();
     });
     connect(canvas_, &CanvasWidget::brushStrokeContinued, this, [this](const QPointF &point) {
-        session_.setPenInput(canvas_->usingPen() ? canvas_->penPressure() : 1, canvas_->usingPen() && findChild<QCheckBox *>("penSize")->isChecked(), canvas_->usingPen() && findChild<QCheckBox *>("penOpacity")->isChecked());
+        session_.setPenInput(canvas_->usingPen() ? canvas_->penPressure() : 1, canvas_->usingPen() && findChild<QCheckBox *>("penSize")->isChecked(), canvas_->usingPen() && findChild<QCheckBox *>("penOpacity")->isChecked(), canvas_->usingPen());
         session_.continueBrushStroke(point); canvas_->invalidateDocument();
     });
     connect(canvas_, &CanvasWidget::brushStrokeFinished, this, [this] {
@@ -3449,6 +3533,11 @@ void MainWindow::createActions()
     auto *keyboardShortcuts = edit->addAction(tr("Keyboard Shortcuts…"));
     keyboardShortcuts->setObjectName(QStringLiteral("commandKeyboardShortcuts"));
     connect(keyboardShortcuts, &QAction::triggered, this, &MainWindow::keyboardShortcutsDialog);
+    // Settings (mac 1.9.3): Appearance, MCP control, Shortcuts and Updates.
+    auto *settingsAction = edit->addAction(tr("Settings…"));
+    settingsAction->setObjectName(QStringLiteral("commandSettings"));
+    settingsAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
+    connect(settingsAction, &QAction::triggered, this, [this] { showSettings(); });
     edit->addSeparator();
     auto *duplicate = edit->addAction(tr("Duplicate Layer / Layer via Copy")); duplicate->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
     auto *remove = edit->addAction(tr("Delete Layer")); remove->setShortcut(QKeySequence::Delete);
@@ -4416,6 +4505,7 @@ void MainWindow::levelsDialog()
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject); layout->addWidget(buttons);
     hideLivePreview(dialog, live);
+    dialog.setProperty("noPanelUndo", true);
     loadCurrent(); const int result=runFloatingDialog(dialog); colorSampleOverride_ = {}; canvas_->setTool(previousTool); storeCurrent();
     if (result == QDialog::Accepted) { previewEnabled->setChecked(true); preview(); }
     else if (live) session_.previewAdjustment(target, originalAdjustment);
@@ -4568,6 +4658,7 @@ void MainWindow::colorRangeDialog()
         if (mode == 0) { include = bytes; exclude.clear(); } else if (mode == 1) include += bytes; else exclude += bytes;
         refresh();
     };
+    dialog.setProperty("noPanelUndo", true);
     const int result = runFloatingDialog(dialog);
     colorSampleOverride_ = {}; canvas_->setTool(previousTool);
     QImage finalMask;
@@ -4752,7 +4843,10 @@ void MainWindow::curvesDialog()
         else status->clear();
     };
     graph->selectionChanged = refreshSelection; graph->changed = [&, preview] { refreshSelection(graph->selectedIndex()); preview(); };
-    connect(channel, &QComboBox::currentIndexChanged, &dialog, [&](int value) { settings.channel = value; graph->clearSelection(); graph->update(); });
+    // On RGB, where the color channels show too, the button resets them all; on a color channel, just that one (b7153e5).
+    const auto nameReset = [&] { reset->setText(channel->currentIndex() == 0 ? tr("Reset all") : tr("Reset curve")); };
+    nameReset();
+    connect(channel, &QComboBox::currentIndexChanged, &dialog, [&, nameReset](int value) { settings.channel = value; nameReset(); graph->clearSelection(); graph->update(); });
     connect(input, &QSpinBox::valueChanged, &dialog, [&](int value) {
         auto &curve = settings.channels[size_t(channel->currentIndex())]; const int row = graph->selectedIndex(); if (row <= 0 || row + 1 >= curve.size()) return;
         curve[row].x = std::clamp(double(value), curve[row - 1].x + 1, curve[row + 1].x - 1); graph->update(); refreshSelection(row); preview();
@@ -4762,12 +4856,17 @@ void MainWindow::curvesDialog()
         curve[row].y = value; graph->update(); refreshSelection(row); preview();
     });
     connect(remove, &QPushButton::clicked, &dialog, [&] { auto &curve = settings.channels[size_t(channel->currentIndex())]; const int row = graph->selectedIndex(); if (row > 0 && row + 1 < curve.size()) { curve.removeAt(row); graph->clearSelection(); graph->update(); preview(); } });
-    connect(reset, &QPushButton::clicked, &dialog, [&] { settings.channels[size_t(channel->currentIndex())] = {{0, 0}, {255, 255}}; graph->clearSelection(); graph->update(); preview(); });
+    connect(reset, &QPushButton::clicked, &dialog, [&] {
+        if (channel->currentIndex() == 0) for (auto &curve : settings.channels) curve = {{0, 0}, {255, 255}};
+        else settings.channels[size_t(channel->currentIndex())] = {{0, 0}, {255, 255}};
+        graph->clearSelection(); graph->update(); preview();
+    });
     connect(previewEnabled, &QCheckBox::toggled, &dialog, preview);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject); layout->addWidget(buttons);
     refreshSelection(-1);
     hideLivePreview(dialog, live);
+    dialog.setProperty("noPanelUndo", true);
     const int result=runFloatingDialog(dialog);
     if(result==QDialog::Accepted){previewEnabled->setChecked(true);preview();}else if(live)session_.previewAdjustment(target,originalAdjustment);else restoreLayer(document_.get(), session_, target, originalLayer);
     session_.endEdit();syncDocumentViews();
@@ -6402,7 +6501,7 @@ void MainWindow::addNoiseDialog()
     syncDocumentViews();
 }
 
-void MainWindow::layerEffectsDialog(const std::optional<QUuid> &layerId, std::optional<LayerEffectKind> initialKind)
+void MainWindow::layerEffectsDialog(const std::optional<QUuid> &layerId, std::optional<LayerEffectKind> initialKind, bool adding)
 {
     if (!document_ || !session_.canEditEffects()) return;
     const QUuid target = layerId.value_or(document_->activeLayerId.value_or(QUuid()));
@@ -6410,7 +6509,8 @@ void MainWindow::layerEffectsDialog(const std::optional<QUuid> &layerId, std::op
     EffectsDialog dialog(this, session_, target, [this]() {
         canvas_->invalidateDocument();
         canvas_->update();
-    }, initialKind);
+    }, initialKind, adding);
+    dialog.setProperty("noPanelUndo", true);
     runFloatingDialog(dialog);
     syncDocumentViews();
 }
@@ -6468,6 +6568,7 @@ void MainWindow::removeBackgroundDialog()
     qualityChanged(quality->currentIndex());
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject); layout->addWidget(buttons);
+    dialog.setProperty("noPanelUndo", true);
     if (runFloatingDialog(dialog) == QDialog::Accepted) { restore(); session_.removeBackground(settings(), detected.first); }
     else restore();
     session_.endEdit(); syncDocumentViews();
@@ -7471,7 +7572,14 @@ bool MainWindow::confirmReplacement()
 {
     finishWriting();
     if (!document_ || !session_.isModified()) return true;
-    QString name = QFileInfo(document_->projectPath).fileName(); if (name.isEmpty()) name = tr("Untitled");
+    // The saved project, or before that the name its tab shows (the image it was opened from, an artboard's, or
+    // Untitled), so it never asks about an Untitled the tab doesn't show (mac bf3ff57 savePromptName).
+    QString name = QFileInfo(document_->projectPath).fileName();
+    if (name.isEmpty() && tabs_ && currentTab_ >= 0 && currentTab_ < tabs_->count()) {
+        name = tabs_->tabText(currentTab_);
+        name.remove(QStringLiteral(" •"));
+    }
+    if (name.isEmpty()) name = tr("Untitled");
     const auto choice = showMessage(this, tr("Unsaved Changes"), tr("Save changes to %1?").arg(name),
         tr("Your changes will be lost if you don’t save them."),
         QMessageBox::Save | QMessageBox::Cancel | QMessageBox::Discard, QMessageBox::Save);

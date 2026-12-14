@@ -572,10 +572,12 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     layout->addLayout(form);
     auto *format = new QComboBox(&dialog);
     format->setObjectName(QStringLiteral("exportFormat"));
-    enum Kind { Png, Jpeg, Pdf, Exr, Tiff, Gif, Pack, Psd };
+    enum Kind { Png, Jpeg, Pdf, Exr, Tiff, Gif, Pack, Psd, Webp };
     // JPEG and PNG first, as on macOS, then TIFF, PDF and (with an HDR layer) EXR.
     format->addItem(tr("JPEG"), Jpeg);
     format->addItem(tr("PNG"), Png);
+    // WebP for the web (mac 1.9.3), after the everyday two.
+    format->addItem(tr("WebP"), Webp);
     format->addItem(tr("TIFF"), Tiff);
     format->addItem(tr("Channel Pack (PNG)"), Pack);
     format->addItem(tr("PDF"), Pdf);
@@ -584,13 +586,13 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         format->addItem(tr("OpenEXR"), Exr);
     // The layers, for Photoshop and After Effects; last, as an interchange format (mac a0cc980).
     format->addItem(tr("PSD"), Psd);
-    format->setToolTip(tr("Other formats: TIFF, PDF and GIF%1, Channel Pack for game textures, and PSD to keep the layers for Photoshop")
+    format->setToolTip(tr("Other formats: WebP for the web, TIFF, PDF and GIF%1, Channel Pack for game textures, and PSD to keep the layers for Photoshop")
                            .arg(hasHDR ? tr(", EXR to keep light brighter than white") : QString()));
     // The format this document was last exported in; else, for a document begun as an image, that image's format; else
     // the one last used in any document, remembered between launches (mac 2facf90).
     const QStringList kindExtensions{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("pdf"),
                                      QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("pack"),
-                                     QStringLiteral("psd")};
+                                     QStringLiteral("psd"), QStringLiteral("webp")};
     const QString remembered = QSettings().value(QStringLiteral("lastExportFormat"), QStringLiteral("png")).toString();
     const QString starting = !session_.exportedFormat.isEmpty() ? session_.exportedFormat
         : ImageExporter::startingFormat(session_.sourceImagePath, document_->projectPath, remembered);
@@ -666,7 +668,7 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     auto *quality = new QSpinBox(&dialog);
     quality->setObjectName(QStringLiteral("exportQuality"));
     quality->setRange(0, 100);
-    // JPEG's quality from the last export, which the next one starts from.
+    // JPEG's and WebP's quality from the last export, which the next one starts from. WebP at 100% is lossless.
     quality->setValue(std::clamp(QSettings().value(QStringLiteral("jpegExportQuality"), 85).toInt(), 0, 100));
     form->addRow(tr("Quality"), quality);
     // A PNG at 16 bits a channel: off by default, it's about twice the size.
@@ -717,13 +719,19 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         if (f == Psd) { const QSignalBlocker a(width), b(height); width->setValue(original.width()); height->setValue(original.height()); }
         setRow(color, f != Psd); setRow(profiles, f != Psd);
         const bool supportsCMYK = f == Jpeg || f == Pdf || f == Tiff;
-        setRow(quality, f == Jpeg);
+        setRow(quality, f == Jpeg || f == Webp);
+        quality->setToolTip(f == Webp ? tr("At 100%, WebP is lossless: every pixel is kept, as in a PNG.") : QString());
         setRow(sixteenBit, f == Png && hasDeep);
         color->setEnabled(supportsCMYK);
         if (!supportsCMYK)
             color->setCurrentIndex(0);
         profiles->setEnabled(color->currentIndex() == 1);
-        quality->setEnabled(f == Jpeg);
+        quality->setEnabled(f == Jpeg || f == Webp);
+        if (f == Webp && std::max(width->value(), height->value()) > ImageExporter::webpMaxSide()) {
+            buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+            status->setText(tr("WebP images can be up to 16,383 pixels on a side. Export a smaller size."));
+            return;
+        }
         const bool valid = qint64(width->value()) * height->value() <= DocumentLimits::maxSurfacePixels &&
                            (color->currentIndex() != 1 || !available.isEmpty());
         buttons->button(QDialogButtonBox::Save)->setEnabled(valid);
@@ -748,6 +756,11 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         }
         if (color->currentIndex() == 1 && !available.isEmpty())
             shown = CMYK::proof(shown, available[profiles->currentIndex()]);
+        if (f == Webp) {
+            const auto encoded = ImageExporter::webp(shown, quality->value() / 100.0);
+            if (encoded) shown = encoded->preview;
+            if (encoded && size == requested) fileSize = QLocale().formattedDataSize(encoded->data.size());
+        }
         if (f == Jpeg && color->currentIndex() == 0) {
             const auto encoded = ImageExporter::jpeg(shown, quality->value(), matte, document_->resolution);
             if (encoded)
@@ -759,6 +772,8 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         summary->setText(f == Psd ? tr("Layers, folders and masks kept · sRGB")
                          : f == Exr ? tr("Brighter than white kept · Transparency kept")
                          : color->currentIndex() == 1 ? tr("CMYK – %1").arg(profiles->currentText())
+                         : f == Webp ? tr("Transparency kept · sRGB") + (quality->value() >= 100 ? tr(" · Lossless") : QString())
+                             + (fileSize.isEmpty() ? QString() : QStringLiteral("    ") + fileSize)
                          : f == Png || f == Tiff ? tr("Transparency kept · sRGB") : tr("sRGB")
                          + (fileSize.isEmpty() ? QString() : QStringLiteral("    ") + fileSize));
         scene->clear();
@@ -799,10 +814,10 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     timer->stop();
     session_.exportedFormat = kindExtensions[kind()];
     QSettings().setValue(QStringLiteral("lastExportFormat"), kindExtensions[kind()]);
-    if (kind() == Jpeg)
+    if (kind() == Jpeg || kind() == Webp)
         QSettings().setValue(QStringLiteral("jpegExportQuality"), quality->value());
     const QStringList extensions{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("pdf"),
-                                 QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("png"), QStringLiteral("psd")};
+                                 QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("png"), QStringLiteral("psd"), QStringLiteral("webp")};
     const QString ext = extensions[kind()];
     // Named after the project or the image it began as and, for an image, in its folder (mac exportName).
     const QString folder = ImageExporter::exportFolder(document_->projectPath, session_.sourceImagePath);
@@ -868,6 +883,9 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         break;
     case Exr:
         bytes = HdrImage::encode(image, &error);
+        break;
+    case Webp:
+        if (const auto encoded = ImageExporter::webp(image, quality->value() / 100.0, &error)) bytes = encoded->data;
         break;
     case Tiff:
         bytes = PrintExporter::tiff(image, document_->resolution, profile, &error);

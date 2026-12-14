@@ -200,6 +200,12 @@ static QJsonObject effectsObject(const LayerEffects &effects)
     if (effects.innerShadow) obj.insert(QStringLiteral("innerShadow"), innerShadowObject(*effects.innerShadow));
     if (effects.outerGlow) obj.insert(QStringLiteral("outerGlow"), outerGlowObject(*effects.outerGlow));
     if (effects.innerGlow) obj.insert(QStringLiteral("innerGlow"), innerGlowObject(*effects.innerGlow));
+    if (effects.fill) {
+        QJsonObject fill;
+        if (effects.fill->enabled.has_value()) fill.insert(QStringLiteral("enabled"), *effects.fill->enabled);
+        fill.insert(QStringLiteral("opacity"), effects.fill->opacity);
+        obj.insert(QStringLiteral("fill"), fill);
+    }
     return obj;
 }
 
@@ -369,6 +375,7 @@ int ProjectWriter::minimumRequiredVersion(const Document &document)
     for (const Layer &layer : document.layers) {
         if (layer.gif) minRequired = std::max(minRequired, 17);
         if (layer.movie) minRequired = std::max(minRequired, 23);
+        if (layer.effects && layer.effects->fill) minRequired = std::max(minRequired, 24);
         if (layer.group || layer.parentId.has_value()) minRequired = std::max(minRequired, 2);
         if (layer.opacity != 1.0 || layer.blendMode != BlendMode::Normal) minRequired = std::max(minRequired, 3);
         if (!layer.mask.isNull() || !layer.maskFile.isEmpty()) {
@@ -451,6 +458,9 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
             }
             if (!layer.effects->isValid()) {
                 fail(QStringLiteral("Invalid layer effects parameters."));
+            }
+            if (layer.effects->fill && targetVersion < 24) {
+                fail(QStringLiteral("the Fill effect requires format version 24; this document is version %1.").arg(targetVersion));
             }
         }
         if (layer.group) {
@@ -597,11 +607,11 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
                 if (!DeepImage::canonical(it.value()).save(root.filePath("images/" + id + QStringLiteral(".frame-%1.png").arg(it.key())), "PNG")) fail(QStringLiteral("Could not save GIF frame"));
             value.insert("gif", GifIO::metadata(a, id));
         }
-        // A movie layer's link (mac b469ec1 ProjectLayerRecord.movie): macOS reads it only from a version 23 manifest, from
+        // A movie layer's link (mac b469ec1 ProjectLayerRecord.movie): macOS reads it only from a version 23 or later manifest, from
         // a layer with its frame as an image, not a folder or a GIF.
         if (layer.movie) {
             const MovieLink &movie = *layer.movie;
-            if (targetVersion != 23 || layer.image.isNull() || layer.group || layer.gif || !std::isfinite(movie.duration) || movie.duration <= 0
+            if (targetVersion < 23 || layer.image.isNull() || layer.group || layer.gif || !std::isfinite(movie.duration) || movie.duration <= 0
                 || !std::isfinite(movie.seconds) || movie.seconds < 0 || movie.seconds > movie.duration)
                 fail(QStringLiteral("Movie layers require format version 23; this document is version %1.").arg(targetVersion));
             QJsonObject link;

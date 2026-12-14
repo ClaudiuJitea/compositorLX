@@ -13,6 +13,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QMessageBox>
+#include <QJsonObject>
 
 #include <memory>
 #include <optional>
@@ -35,6 +36,8 @@ class QSpinBox;
 class QColorDialog;
 class QPushButton;
 class QMenu;
+class QLocalServer;
+class QAction;
 
 namespace compositor {
 
@@ -61,6 +64,12 @@ public:
     ~MainWindow() override;
 
     bool openProject(const QString &path);
+    // MCP control (mac 1.9.3): the editor answers `compositor-lx --mcp` on a socket only this user can open. The real
+    // app starts it; tests call mcpPerform with a request as the companion sends it ({action, arguments, input?, output?}).
+    void startMcpServer();
+    QJsonObject mcpPerform(const QJsonObject &request);
+    // Settings: General (Appearance, MCP control and the AI apps to add Compositor to), Shortcuts and Updates.
+    void showSettings(int page = 0);
     bool importImageFiles(const QStringList &paths, const std::optional<QPointF> &center = std::nullopt);
     // Dropped or handed-in files: one project at most, opened first, then the images (mac ProjectController.receive).
     bool receiveFiles(const QStringList &paths, const std::optional<QPointF> &point = std::nullopt);
@@ -194,6 +203,14 @@ protected:
     bool eventFilter(QObject *watched, QEvent *event) override;
 
 private:
+    struct McpCommand { QString title; QPointer<QAction> action; QPointer<QToolButton> button; bool enabled = false; };
+    QUuid mcpTabId(int index);
+    QJsonObject mcpProject(int index);
+    QVector<McpCommand> mcpCommands();
+    void mcpAuthorize();
+    QJsonObject mcpRun(const QString &action, const QJsonObject &args, const QString &input, const QString &output);
+    QPointer<QLocalServer> mcpServer_;
+    bool mcpHandling_ = false;
     QToolButton *alignButton_ = nullptr;
     // Destructive filter previews (C1). Large layers render on a worker from a snapshot of the document and only the
     // newest result is shown; small layers, and the final render when the dialog closes, run synchronously.
@@ -274,7 +291,7 @@ private:
     void selectSubjectAction();
     void selectObjectRequested(const QPoint &point, int mode, int edgeOffset, bool smoothEdges, bool sampleAllLayers);
     void layerEffectsDialog(const std::optional<QUuid> &layerId = std::nullopt,
-                            std::optional<LayerEffectKind> initialKind = std::nullopt);
+                            std::optional<LayerEffectKind> initialKind = std::nullopt, bool adding = false);
     void beginPersistentTransform(const QString &name);
     void finishPersistentTransform(bool apply);
     void updateTransformButtons();
@@ -418,6 +435,9 @@ private:
     QPointer<InlineTextEditor> inlineTextEditor_;
     EditorSession session_;
     double brushDiameter_ = 40;
+    // Each of the Brush's tips keeps its own size: a broad airbrush and a fine pen aren't the same brush resized (mac
+    // EditorSession.brushKindSizes).
+    QHash<int, double> brushKindSizes_{{1, 6.0}, {2, 4.0}};
     double brushHardness_ = 1;
     double brushOpacity_ = 1;
     double blurRadius_ = 5;

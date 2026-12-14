@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CompositorLX VERSION 0.7.6.4 LANGUAGES C CXX)
+project(CompositorLX VERSION 0.9.3 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(FetchContent)
@@ -46,6 +46,9 @@ endif()
 if(NOT TARGET heif AND NOT LIBHEIF_FOUND AND NOT (LIBHEIF_INCLUDE_DIR AND LIBHEIF_LIBRARY))
     message(FATAL_ERROR "libheif development files are required for HEIC/HEIF import")
 endif()
+
+# WebP export (mac 1.9.3 links libwebp's encoder; LX uses the system's).
+pkg_check_modules(LIBWEBP REQUIRED IMPORTED_TARGET libwebp)
 
 find_library(LIBRAW_LIBRARY NAMES raw raw_r libraw.so.23 libraw_r.so.23 PATHS /usr/lib/x86_64-linux-gnu /usr/lib REQUIRED)
 if(NOT LIBRAW_LIBRARY)
@@ -218,6 +221,7 @@ if(COMPOSITOR_ENABLE_VULKAN AND COMPOSITOR_VULKAN_INCLUDE_DIR)
 else()
     message(STATUS "Vulkan renderer: disabled (CPU fallback)")
 endif()
+target_link_libraries(compositor_core PRIVATE PkgConfig::LIBWEBP)
 if(TARGET heif OR LIBHEIF_FOUND OR (LIBHEIF_INCLUDE_DIR AND LIBHEIF_LIBRARY))
     if(TARGET heif)
         target_link_libraries(compositor_core PRIVATE heif)
@@ -293,6 +297,11 @@ add_library(compositor_ui STATIC
     src/ui/MainWindowLayerMenu.cpp
     src/ui/MainWindow.h
     src/ui/NumericScrub.cpp
+    src/ui/PanelUndo.cpp
+    src/ui/McpCompanion.cpp
+    src/ui/McpConnect.cpp
+    src/ui/MainWindowMcp.cpp
+    src/ui/SettingsDialog.cpp
     src/ui/NumericScrub.h
     src/ui/RawDevelopDialog.cpp
     src/ui/RawDevelopDialog.h

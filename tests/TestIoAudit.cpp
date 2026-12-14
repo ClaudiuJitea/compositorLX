@@ -2095,9 +2095,10 @@ void TestIoAudit::psdHeadersRejected()
 {
     PSDImportResult result; QString error;
     QVERIFY(!PSDReader::read(psd::build(8, 8, {}, false, 8, 9), result, &error));       // Lab
-    QVERIFY2(error.contains(QStringLiteral("8-bit RGB")), qPrintable(error));
-    QVERIFY(!PSDReader::read(psd::build(8, 8, {}, false, 16, 3), result, &error));      // 16-bit
-    QVERIFY2(error.contains(QStringLiteral("8-bit RGB")), qPrintable(error));
+    QVERIFY2(error.contains(QStringLiteral("Only RGB and CMYK")), qPrintable(error));
+    // 16-bit files import since 1.9.3 (mac ebeff47); 32-bit ones still don't.
+    QVERIFY(!PSDReader::read(psd::build(8, 8, {}, false, 32, 3), result, &error));
+    QVERIFY2(error.contains(QStringLiteral("8-bit and 16-bit")), qPrintable(error));
     QVERIFY(!PSDReader::read(psd::build(8, 8, {}, false, 8, 1), result, &error));       // grayscale
     QByteArray version3 = psd::build(8, 8, {}); version3[5] = 3;
     QVERIFY(!PSDReader::read(version3, result, &error));

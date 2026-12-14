@@ -108,9 +108,9 @@ QString ShortcutManager::validate(const QMap<QString, QKeySequence> &candidateOv
         if (chord == QKeySequence(Qt::CTRL | Qt::Key_Q)) {
             return QCoreApplication::translate("ShortcutManager", "%1 is reserved for Quit.").arg(chord.toString(QKeySequence::NativeText));
         }
-        // Ctrl+comma opens Preferences (GNOME HIG), kept free for it.
+        // Ctrl+comma opens Settings (GNOME HIG Preferences), kept for it.
         if (chord == QKeySequence(Qt::CTRL | Qt::Key_Comma)) {
-            return QCoreApplication::translate("ShortcutManager", "%1 is reserved for Preferences.").arg(chord.toString(QKeySequence::NativeText));
+            return QCoreApplication::translate("ShortcutManager", "%1 is reserved for Settings.").arg(chord.toString(QKeySequence::NativeText));
         }
         const int key = comb.key();
         const bool ctrlAlt = mods.testFlag(Qt::ControlModifier) && mods.testFlag(Qt::AltModifier);

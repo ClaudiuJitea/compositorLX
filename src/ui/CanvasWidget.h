@@ -29,7 +29,15 @@ public:
     struct DragOutSize { QString text; QPointF corner; bool line = false, shape = false; };
     // While a filter's panel is open: where its point is (a crosshair in a ring, mac TransformOverlay's
     // drawRGBSplitCenter), which a click or drag on the canvas moves, even though the panel holds the other tools.
-    void setFilterPoint(const std::optional<QPointF> &documentPoint) { filterPoint_ = documentPoint; filterPointDragging_ = false; update(); }
+    // While a filter's point is placed on the canvas (Volumetric Light's light), a click places it: the tool's cursor and
+    // brush outline give way to a crosshair (mac 962d78f).
+    void setFilterPoint(const std::optional<QPointF> &documentPoint)
+    {
+        const bool was = filterPoint_.has_value();
+        filterPoint_ = documentPoint; filterPointDragging_ = false;
+        if (was != filterPoint_.has_value()) refreshCursor();
+        update();
+    }
     [[nodiscard]] std::optional<QPointF> filterPoint() const { return filterPoint_; }
     // How much a Ctrl- or Alt-scroll zooms (mac CanvasView.wheelZoomFactor).
     [[nodiscard]] static double wheelZoomFactor(double deltaY, bool inverted);

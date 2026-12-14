@@ -32,6 +32,11 @@ public:
     static QString exportFolder(const QString &projectPath, const QString &sourceImage);
     static std::optional<JpegResult> jpeg(const QImage &source, int quality, const QColor &matte,
                                           double resolution, QString *error = nullptr);
+    // As WebP (libwebp), transparency kept: lossy at `quality` below 1, lossless at 1. WebP holds no resolution, so none
+    // is written. The preview is the file read back, so the dialog shows its artifacts (mac 1.9.3 ImageExporter.webp).
+    static std::optional<JpegResult> webp(const QImage &source, double quality, QString *error = nullptr);
+    // libwebp's largest side, 16,383 pixels.
+    static int webpMaxSide();
     // Export Layers as PNGs (mac 0673a4a ImageExporter.layerPNGData): the layer `id` on its own, as it looks in the
     // document, trimmed to its pixels. None when it has none, as an adjustment layer or an empty one.
     static std::optional<QByteArray> layerPng(const Document &document, const QUuid &id, QString *error = nullptr);

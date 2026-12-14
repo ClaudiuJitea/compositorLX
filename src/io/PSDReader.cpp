@@ -2,9 +2,11 @@
 #include "io/CMYK.h"
 #include "io/PSDText.h"
 #include "io/PSDVector.h"
+#include "io/ProjectWriter.h"
 #include "rendering/RasterOperations.h"
 
 #include <QFile>
+#include <zlib.h>
 #include <QFileInfo>
 #include <QMap>
 #include <QSet>
@@ -22,8 +24,9 @@ QString psdErrorMessage(PSDErrorCode code)
     case PSDErrorCode::UnsupportedVersion:
         return QStringLiteral("This Photoshop file uses a format version Compositor can’t read.");
     case PSDErrorCode::UnsupportedColorMode:
+        return QStringLiteral("Only RGB and CMYK Photoshop files can be imported.");
     case PSDErrorCode::UnsupportedDepth:
-        return QStringLiteral("Only 8-bit RGB Photoshop files can be imported.");
+        return QStringLiteral("Only 8-bit and 16-bit Photoshop files can be imported.");
     case PSDErrorCode::UnsupportedCompression:
         return QStringLiteral("This Photoshop file uses a layer compression method that isn’t supported.");
     case PSDErrorCode::TooLarge:
@@ -605,10 +608,83 @@ bool decodeRaw(int width, int height, const QByteArray &data,
     return true;
 }
 
+// ZIP: a zlib stream, and with prediction each sample stored as its difference from the one before it in the row
+// (mac 1.9.3 PSDChannelCoder.inflate).
+bool inflatePlane(const QByteArray &data, int width, int height, int bytesPerSample, bool predicted,
+                  QVector<quint8> &plane, QString *error)
+{
+    const qint64 rowBytes = qint64(width) * bytesPerSample, expected = rowBytes * height;
+    if (expected > INT_MAX || data.size() <= 2) {
+        if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
+        return false;
+    }
+    plane.resize(int(expected));
+    uLongf written = uLongf(expected);
+    const int status = ::uncompress(reinterpret_cast<Bytef *>(plane.data()), &written,
+                                    reinterpret_cast<const Bytef *>(data.constData()), uLong(data.size()));
+    if ((status != Z_OK && status != Z_BUF_ERROR) || qint64(written) != expected) {
+        if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
+        return false;
+    }
+    if (!predicted) return true;
+    for (int row = 0; row < height; ++row) {
+        quint8 *line = plane.data() + row * rowBytes;
+        if (bytesPerSample == 2) {
+            quint16 previous = 0;
+            for (int x = 0; x < width; ++x) {
+                previous = quint16(previous + ((quint16(line[x * 2]) << 8) | line[x * 2 + 1]));
+                line[x * 2] = quint8(previous >> 8); line[x * 2 + 1] = quint8(previous & 0xff);
+            }
+        } else {
+            for (int x = 1; x < width; ++x) line[x] = quint8(line[x] + line[x - 1]);
+        }
+    }
+    return true;
+}
+
+// The high byte of each big-endian 16-bit sample: for a mask, and for CMYK, which come in at 8 bits.
+QVector<quint8> eightBit(const QVector<quint8> &plane)
+{
+    QVector<quint8> out(plane.size() / 2);
+    for (int i = 0; i < out.size(); ++i) out[i] = plane[i * 2];
+    return out;
+}
+
+// A 16-bit layer from big-endian 16-bit planes, colors as they are (not premultiplied), as Photoshop stores them.
+QImage makeRgbaImage16(int width, int height, const QVector<quint8> &red, const QVector<quint8> &green,
+                       const QVector<quint8> &blue, const QVector<quint8> &alpha)
+{
+    QImage image(width, height, QImage::Format_RGBA64);
+    if (image.isNull()) return {};
+    for (int y = 0; y < height; ++y) {
+        auto *row = reinterpret_cast<QRgba64 *>(image.scanLine(y));
+        for (int x = 0; x < width; ++x) {
+            const int s = (y * width + x) * 2;
+            const auto sample = [s](const QVector<quint8> &p) { return quint16((quint16(p[s]) << 8) | p[s + 1]); };
+            row[x] = QRgba64::fromRgba64(sample(red), sample(green), sample(blue), sample(alpha));
+        }
+    }
+    return image.convertToFormat(QImage::Format_RGBA64_Premultiplied);
+}
+
 bool decodeChannelPlane(int compression, int width, int height, const QByteArray &payload,
                         bool largeDocument, const std::optional<PSDCrop> &crop,
-                        QVector<quint8> &outPlane, QString *error)
+                        QVector<quint8> &outPlane, QString *error, int bytesPerSample = 1)
 {
+    // A channel's bytes, `bytesPerSample` to a pixel, each sample big-endian as stored. Raw and PackBits work on bytes,
+    // so a 16-bit row is just twice as many of them.
+    if (compression == 2 || compression == 3) {
+        QVector<quint8> plane;
+        if (!inflatePlane(payload, width, height, bytesPerSample, compression == 3, plane, error)) return false;
+        if (!crop) { outPlane = std::move(plane); return true; }
+        const QByteArray bytes(reinterpret_cast<const char *>(plane.constData()), plane.size());
+        return decodeChannelPlane(0, width, height, bytes, largeDocument, crop, outPlane, error, bytesPerSample);
+    }
+    if (bytesPerSample > 1) {
+        std::optional<PSDCrop> scaled = crop;
+        if (scaled) { scaled->x *= bytesPerSample; scaled->width *= bytesPerSample; }
+        return decodeChannelPlane(compression, width * bytesPerSample, height, payload, largeDocument, scaled, outPlane, error);
+    }
     if (compression == 0) {
         return decodeRaw(width, height, payload, crop, outPlane, error);
     }
@@ -778,6 +854,12 @@ std::optional<QJsonObject> parseAdjustment(const QMap<QString, QByteArray> &extr
 
 } // namespace
 
+bool PSDReader::decodeChannel(int compression, int width, int height, const QByteArray &data, int bytesPerSample,
+                              QVector<quint8> &plane, QString *error)
+{
+    return decodeChannelPlane(compression, width, height, data, false, std::nullopt, plane, error, bytesPerSample);
+}
+
 std::optional<QJsonObject> PSDReader::levelsAdjustment(const QByteArray &data) { return parseLevelsAdjustment(data); }
 std::optional<QJsonObject> PSDReader::hueSaturationAdjustment(const QByteArray &data) { return parseHueSaturationAdjustment(data); }
 
@@ -911,10 +993,12 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
         return false;
     }
 
-    if (depth != 8) {
+    // 16-bit layers come in as 16-bit layers; their masks, and CMYK, at 8 bits (mac 1.9.3).
+    if (depth != 8 && depth != 16) {
         if (error) *error = psdErrorMessage(PSDErrorCode::UnsupportedDepth);
         return false;
     }
+    const int bytesPerSample = depth / 8;
 
     if (mode != 3 && mode != 4) { // RGB or CMYK
         if (error) *error = psdErrorMessage(PSDErrorCode::UnsupportedColorMode);
@@ -950,6 +1034,8 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
 
     QByteArray iccData;
     double resolution = 72.0;
+    // Photoshop's global light, which effects set to use it take their angle from (mac 1.9.3, resource 1037).
+    double globalAngle = 120.0;
     while (cursor.offset() + 12 <= resourcesEnd) {
         QString sig;
         if (!cursor.readString(4, sig) || sig != QStringLiteral("8BIM")) break;
@@ -970,6 +1056,10 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
             double res = double(fixed) / 65536.0;
             if (!std::isfinite(res) || res < 1.0) res = 72.0;
             resolution = std::clamp(res, 1.0, 9600.0);
+        }
+        if (id == 1037 && length >= 4) {
+            quint32 angle = 0;
+            if (cursor.readU32(angle)) globalAngle = double(qint32(angle));
         }
         if(id==1039&&lengthInt>0) {cursor.setOffset(dataStart);cursor.readBytes(lengthInt,iccData);}
         int nextResOffset = 0;
@@ -1040,12 +1130,14 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
             if (error) *error = psdErrorMessage(PSDErrorCode::UnsupportedCompression);
             return false;
         }
+        // A 16-bit composite is twice as many bytes to a row; raw and PackBits work on bytes.
+        const int compositeRowBytes = canvasWidth * bytesPerSample;
         const int numChannels = std::clamp(static_cast<int>(headerChannels), 3, mode==4?5:4);
         QVector<quint8> redPlane, greenPlane, bluePlane, alphaPlane, blackPlane;
         bool ok = true;
         if (comp == 0) {
             qint64 planeSize64 = 0;
-            if (!checkedMultiply(canvasWidth, canvasHeight, planeSize64) || planeSize64 > INT_MAX) {
+            if (!checkedMultiply(compositeRowBytes, canvasHeight, planeSize64) || planeSize64 > INT_MAX) {
                 if (error) *error = psdErrorMessage(PSDErrorCode::TooLarge);
                 return false;
             }
@@ -1055,17 +1147,17 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                  cursor.readBytes(planeSize, greenBytes) &&
                  cursor.readBytes(planeSize, blueBytes);
             if (ok) {
-                decodeRaw(canvasWidth, canvasHeight, redBytes, std::nullopt, redPlane, error);
-                decodeRaw(canvasWidth, canvasHeight, greenBytes, std::nullopt, greenPlane, error);
-                decodeRaw(canvasWidth, canvasHeight, blueBytes, std::nullopt, bluePlane, error);
+                decodeRaw(compositeRowBytes, canvasHeight, redBytes, std::nullopt, redPlane, error);
+                decodeRaw(compositeRowBytes, canvasHeight, greenBytes, std::nullopt, greenPlane, error);
+                decodeRaw(compositeRowBytes, canvasHeight, blueBytes, std::nullopt, bluePlane, error);
                 if(mode==4){
                     QByteArray key;ok=numChannels>=4&&cursor.readBytes(planeSize,key);
-                    if(ok)ok=decodeRaw(canvasWidth,canvasHeight,key,std::nullopt,blackPlane,error);
-                    if(ok&&numChannels>=5){ok=cursor.readBytes(planeSize,alphaBytes);if(ok)ok=decodeRaw(canvasWidth,canvasHeight,alphaBytes,std::nullopt,alphaPlane,error);}
+                    if(ok)ok=decodeRaw(compositeRowBytes,canvasHeight,key,std::nullopt,blackPlane,error);
+                    if(ok&&numChannels>=5){ok=cursor.readBytes(planeSize,alphaBytes);if(ok)ok=decodeRaw(compositeRowBytes,canvasHeight,alphaBytes,std::nullopt,alphaPlane,error);}
                     else{alphaPlane.resize(planeSize);alphaPlane.fill(255);}
                 }else{
                 if (numChannels >= 4 && cursor.readBytes(planeSize, alphaBytes)) {
-                    decodeRaw(canvasWidth, canvasHeight, alphaBytes, std::nullopt, alphaPlane, error);
+                    decodeRaw(compositeRowBytes, canvasHeight, alphaBytes, std::nullopt, alphaPlane, error);
                 } else {
                     alphaPlane.resize(planeSize);
                     alphaPlane.fill(255);
@@ -1092,14 +1184,14 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
             if (ok) {
                 const auto unpackPlane = [&](QVector<quint8> &plane, int channelIndex) -> bool {
                     qint64 planeSize64 = 0;
-                    if (!checkedMultiply(canvasWidth, canvasHeight, planeSize64) || planeSize64 > INT_MAX) return false;
+                    if (!checkedMultiply(compositeRowBytes, canvasHeight, planeSize64) || planeSize64 > INT_MAX) return false;
                     plane.resize(static_cast<int>(planeSize64));
                     for (int row = 0; row < canvasHeight; ++row) {
                         const int count = scanlineCounts[channelIndex * canvasHeight + row];
                         int end = 0;
                         if (!checkedAdd(cursor.offset(), count, end) || end > cursor.size()) return false;
                         int written = 0;
-                        while (written < canvasWidth) {
+                        while (written < compositeRowBytes) {
                             if (cursor.offset() >= end) return false;
                             quint8 b = 0;
                             cursor.readU8(b);
@@ -1107,20 +1199,20 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                             if (n >= 0) {
                                 const int len = static_cast<int>(n) + 1;
                                 int readEnd = 0;
-                                if (written + len > canvasWidth || !checkedAdd(cursor.offset(), len, readEnd) || readEnd > end) return false;
+                                if (written + len > compositeRowBytes || !checkedAdd(cursor.offset(), len, readEnd) || readEnd > end) return false;
                                 for (int i = 0; i < len; ++i) {
                                     quint8 val = 0;
                                     cursor.readU8(val);
-                                    plane[row * canvasWidth + written + i] = val;
+                                    plane[row * compositeRowBytes + written + i] = val;
                                 }
                                 written += len;
                             } else if (n != -128) {
                                 const int len = 1 - static_cast<int>(n);
-                                if (written + len > canvasWidth || cursor.offset() >= end) return false;
+                                if (written + len > compositeRowBytes || cursor.offset() >= end) return false;
                                 quint8 val = 0;
                                 cursor.readU8(val);
                                 for (int i = 0; i < len; ++i) {
-                                    plane[row * canvasWidth + written + i] = val;
+                                    plane[row * compositeRowBytes + written + i] = val;
                                 }
                                 written += len;
                             }
@@ -1132,12 +1224,12 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                 ok = unpackPlane(redPlane, 0) &&
                      unpackPlane(greenPlane, 1) &&
                      unpackPlane(bluePlane, 2);
-                if(mode==4){ok=ok&&numChannels>=4&&unpackPlane(blackPlane,3);if(ok&&numChannels>=5)ok=unpackPlane(alphaPlane,4);else{alphaPlane.resize(canvasWidth*canvasHeight);alphaPlane.fill(255);}}
+                if(mode==4){ok=ok&&numChannels>=4&&unpackPlane(blackPlane,3);if(ok&&numChannels>=5)ok=unpackPlane(alphaPlane,4);else{alphaPlane.resize(compositeRowBytes*canvasHeight);alphaPlane.fill(255);}}
                 else{
                 if (ok && numChannels >= 4) {
                     ok = unpackPlane(alphaPlane, 3);
                 } else {
-                    qint64 planeSize64 = static_cast<qint64>(canvasWidth) * canvasHeight;
+                    qint64 planeSize64 = static_cast<qint64>(compositeRowBytes) * canvasHeight;
                     alphaPlane.resize(static_cast<int>(planeSize64));
                     alphaPlane.fill(255);
                 }
@@ -1149,8 +1241,16 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
             return false;
         }
         QImage composite;
+        if (bytesPerSample == 2 && mode != 4) {
+            composite = makeRgbaImage16(canvasWidth, canvasHeight, redPlane, greenPlane, bluePlane, alphaPlane);
+        } else {
+        if (bytesPerSample == 2) {
+            redPlane = eightBit(redPlane); greenPlane = eightBit(greenPlane); bluePlane = eightBit(bluePlane);
+            blackPlane = eightBit(blackPlane); alphaPlane = eightBit(alphaPlane);
+        }
         if(mode==4)composite=cmykImage(canvasWidth,canvasHeight,redPlane,greenPlane,bluePlane,blackPlane,alphaPlane);
         else composite=makeRgbaImage(canvasWidth, canvasHeight, redPlane, greenPlane, bluePlane, alphaPlane);
+        }
         Layer bg;
         bg.id = QUuid::createUuid();
         bg.name = QStringLiteral("Background");
@@ -1160,6 +1260,8 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
         tempDoc.layers.push_back(std::move(bg));
         tempDoc.activeLayerId = tempDoc.layers.first().id;
 
+        // 16-bit layers (12) and a Fill effect (24) need a newer manifest than the importer's default.
+        tempDoc.formatVersion = std::max(tempDoc.formatVersion, ProjectWriter::minimumRequiredVersion(tempDoc));
         result.document = std::move(tempDoc);
         result.conversions = std::move(conversions);
         return true;
@@ -1525,9 +1627,10 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
 
             if (targetW > 0 && targetH > 0) {
                 QVector<quint8> plane;
-                if (!decodeChannelPlane(static_cast<int>(compression), srcW, srcH, payload, isPSB, crop, plane, error)) {
+                if (!decodeChannelPlane(static_cast<int>(compression), srcW, srcH, payload, isPSB, crop, plane, error, bytesPerSample)) {
                     return false;
                 }
+                if (bytesPerSample == 2 && (isMask || mode == 4)) plane = eightBit(plane);
                 planes[channel.first] = std::move(plane);
             }
             if (!cursor.setOffset(chEnd)) {
@@ -1551,6 +1654,18 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                 return false;
             }
             const int total = static_cast<int>(total64);
+            if (bytesPerSample == 2 && mode != 4) {
+                const QVector<quint8> none(total * 2, 0), full(total * 2, 255);
+                const QVector<quint8> &red = planes.contains(0) ? planes[0] : none, &green = planes.contains(1) ? planes[1] : none,
+                                      &blue = planes.contains(2) ? planes[2] : none, &alpha = planes.contains(-1) ? planes[-1] : full;
+                if (red.size() < total * 2 || green.size() < total * 2 || blue.size() < total * 2 || alpha.size() < total * 2) {
+                    if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
+                    return false;
+                }
+                layer.image = makeRgbaImage16(width, height, red, green, blue, alpha);
+                usedPixels += total;
+                continue;
+            }
             const QVector<quint8> black(total, 0);
             const QVector<quint8> opaque(total, 255);
 
@@ -1608,6 +1723,9 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
         layer.visible = !rawLayer.hidden;
 
         const PSDLayerKind kind = layerKind(rawLayer, isGroup);
+        // The layer's effects as the editor's, and what of them couldn't come across (mac 1.9.3 PSDEffects).
+        const auto parsedEffects = isGroup ? std::nullopt : PSDEffects::parse(rawLayer.extra, rawLayer.fill, globalAngle);
+        const bool keptEffects = parsedEffects && !parsedEffects->effects.isEmpty();
 
         if (rawLayer.cropped) {
             conversions.append(PSDConversion{
@@ -1661,10 +1779,11 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                 QStringLiteral("The smart object was rasterized. Linked contents can’t be edited.")
             });
         } else if (kind == PSDLayerKind::Effects) {
-            conversions.append(PSDConversion{
-                QUuid::createUuid(), layer.name,
-                QStringLiteral("Layer effects were discarded, so the appearance may differ.")
-            });
+            if (!keptEffects && (!parsedEffects || parsedEffects->notes.isEmpty()))
+                conversions.append(PSDConversion{
+                    QUuid::createUuid(), layer.name,
+                    QStringLiteral("Layer effects were discarded, so the appearance may differ.")
+                });
         } else if (kind == PSDLayerKind::Other) {
             conversions.append(PSDConversion{
                 QUuid::createUuid(), layer.name,
@@ -1695,15 +1814,10 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
             }
         }
 
-        const bool hasEffects = (kind == PSDLayerKind::Effects ||
-                                 rawLayer.extra.contains(QStringLiteral("lfx2")) ||
-                                 rawLayer.extra.contains(QStringLiteral("lrFX")) ||
-                                 rawLayer.extra.contains(QStringLiteral("lmfx")));
-        if (hasEffects && rawLayer.fill != 255) {
-            layer.opacity = std::clamp(double(rawLayer.opacity) / 255.0, 0.0, 1.0);
-        } else {
-            layer.opacity = std::clamp((double(rawLayer.opacity) / 255.0) * (double(rawLayer.fill) / 255.0), 0.0, 1.0);
-        }
+        if (parsedEffects)
+            for (const QString &note : parsedEffects->notes) conversions.append(PSDConversion{QUuid::createUuid(), layer.name, note});
+        // Fill comes in as the Fill effect alongside the others; without them it is the same as fading the layer.
+        layer.opacity = std::clamp((double(rawLayer.opacity) / 255.0) * (keptEffects ? 1.0 : double(rawLayer.fill) / 255.0), 0.0, 1.0);
 
         // Folders and adjustment layers cover the canvas, whatever bounds their record carries (as mac's builder does).
         if (isGroup || kind == PSDLayerKind::Adjustment) {
@@ -1732,6 +1846,9 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                 layer.transform.size = vectorRaster->bounds.size();
             }
         }
+
+        if (keptEffects && !isGroup && !layer.image.isNull() && kind != PSDLayerKind::Adjustment && parsedEffects->effects.isValid())
+            layer.effects = parsedEffects->effects;
 
         if (!rawLayer.maskFromRender && !rawLayer.maskImage.isNull()) {
             const bool covers = isGroup || layer.image.isNull();
@@ -1828,6 +1945,7 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
         tempDoc.activeLayerId = activeId;
     }
 
+    tempDoc.formatVersion = std::max(tempDoc.formatVersion, ProjectWriter::minimumRequiredVersion(tempDoc));
     result.document = std::move(tempDoc);
     result.conversions = std::move(conversions);
     return true;

@@ -5,6 +5,7 @@
 #include <QHash>
 #include <QPainter>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 
 namespace compositor::PSDWriter {
@@ -20,6 +21,9 @@ struct Bytes {
     void zeros(int n) { bytes.append(QByteArray(n, '\0')); }
     void ascii(const char *text) { bytes.append(text); }
     void data(const QByteArray &d, bool lengthPrefixed = false) { if (lengthPrefixed) u32(d.size()); bytes.append(d); }
+    // Room for a length that is known once what it counts is written (mac 48bc310).
+    qsizetype placeholder() { const qsizetype at = bytes.size(); u32(0); return at; }
+    void fill(qsizetype at, qint64 v) { for (int i = 0; i < 4; ++i) bytes[at + i] = char((v >> (24 - 8 * i)) & 0xff); }
     // An additional layer information block, padded to an even length.
     void block(const char *key, const QByteArray &body) {
         ascii("8BIM"); ascii(key);
@@ -179,7 +183,8 @@ void addFolderMask(const Document &document, const Layer &folder, Record &record
     record.channels.push_back({-2, channel(grayPlane(gray, canvas, deep), canvas.width(), canvas.height(), deep)});
 }
 
-QByteArray layerSection(const Document &document, bool deep)
+// The layers' records, bottom first, as Photoshop orders them, each with its channels made.
+QVector<Record> layerRecords(const Document &document, bool deep)
 {
     QHash<QUuid, QVector<const Layer *>> children;
     for (const Layer &layer : document.layers) children[layer.parentId.value_or(QUuid())].push_back(&layer);
@@ -202,7 +207,17 @@ QByteArray layerSection(const Document &document, bool deep)
         }
     };
     visit(QUuid(), 0);
+    return records;
+}
 
+// The layer and mask section, from `records`, straight into the file: their lengths filled in once what they count is
+// written, and each record's channels let go once they're in (mac 48bc310), so a large document holds about one copy
+// of its pixels on the way.
+void writeLayerSection(QVector<Record> &records, Bytes &file)
+{
+    const qsizetype sectionLength = file.placeholder();
+    const qsizetype infoLength = file.placeholder();
+    const qsizetype infoStart = file.bytes.size();
     Bytes info;
     info.i16(-int(records.size()));
     for (const Record &record : std::as_const(records)) {
@@ -243,12 +258,16 @@ QByteArray layerSection(const Document &document, bool deep)
         }
         info.data(extra.bytes, true);
     }
-    for (const Record &record : std::as_const(records)) for (const Channel &c : record.channels) info.data(c.data);
-    if (info.bytes.size() % 2 == 1) info.zeros(1);
-    Bytes section;
-    section.data(info.bytes, true);
-    section.u32(0); // no global layer mask
-    return section.bytes;
+    file.data(info.bytes);
+    info.bytes = {};
+    for (Record &record : records) {
+        for (const Channel &c : std::as_const(record.channels)) file.data(c.data);
+        record.channels = {};
+    }
+    if ((file.bytes.size() - infoStart) % 2 == 1) file.zeros(1);
+    file.fill(infoLength, file.bytes.size() - infoStart);
+    file.u32(0); // no global layer mask
+    file.fill(sectionLength, file.bytes.size() - sectionLength - 4);
 }
 
 // Resolution, and the sRGB profile the pixels are in.
@@ -368,18 +387,26 @@ QByteArray write(const Document &document, QString *error)
         return {};
     }
     const bool deep = sixteenBit(document);
-    const QImage composite = LayerRenderer::flattened(document);
-    if (composite.isNull() || composite.size() != document.canvasSize) {
-        if (error) *error = QStringLiteral("The canvas is too large to allocate for export.");
-        return {};
-    }
+    // The layers' channels are made first, as their sizes go before them; everything after goes straight into the
+    // file, and the flattened copy is drawn only once the layers' channels are in and let go.
+    QVector<Record> records = layerRecords(document, deep);
     Bytes file;
+    qint64 layerBytes = 0;
+    for (const Record &record : std::as_const(records)) { layerBytes += 1024; for (const Channel &c : record.channels) layerBytes += c.data.size(); }
+    // At most what's coming, so the file doesn't grow by copying itself.
+    file.bytes.reserve(qsizetype(std::min<qint64>(layerBytes + qint64(width) * height * 4 * (deep ? 2 : 1) + 8LL * height + 65536, qint64(INT_MAX))));
     // Header: RGB with an alpha channel, which the negative layer count makes the composite's transparency.
     file.ascii("8BPS"); file.u16(1); file.zeros(6);
     file.u16(4); file.u32(height); file.u32(width); file.u16(deep ? 16 : 8); file.u16(3);
     file.u32(0); // no color mode data
     file.data(resources(document.resolution), true);
-    file.data(layerSection(document, deep), true);
+    writeLayerSection(records, file);
+    records = {};
+    const QImage composite = LayerRenderer::flattened(document);
+    if (composite.isNull() || composite.size() != document.canvasSize) {
+        if (error) *error = QStringLiteral("The canvas is too large to allocate for export.");
+        return {};
+    }
     // The flattened image: every plane's rows counted first, then the planes, R, G, B and A.
     const QVector<QByteArray> rgba = planes(composite, QRect(0, 0, width, height), deep);
     if (deep) {

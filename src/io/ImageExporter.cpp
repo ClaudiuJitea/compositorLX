@@ -11,6 +11,9 @@
 #include <QImageWriter>
 #include <QPainter>
 #include <QSaveFile>
+#include <webp/decode.h>
+#include <webp/encode.h>
+#include <webp/types.h>
 
 #include <algorithm>
 #include <cmath>
@@ -55,6 +58,49 @@ bool ImageExporter::writeAtomically(const QByteArray &data, const QString &path,
         return false;
     }
     return true;
+}
+
+int ImageExporter::webpMaxSide() { return WEBP_MAX_DIMENSION; }
+
+std::optional<JpegResult> ImageExporter::webp(const QImage &source, double quality, QString *error)
+{
+    if (source.isNull() || !std::isfinite(quality)) {
+        if (error) *error = QStringLiteral("Invalid WebP export options.");
+        return std::nullopt;
+    }
+    const int width = source.width(), height = source.height();
+    if (width > WEBP_MAX_DIMENSION || height > WEBP_MAX_DIMENSION) {
+        if (error) *error = QStringLiteral("WebP images can be up to 16,383 pixels on a side. Export a smaller size.");
+        return std::nullopt;
+    }
+    // WebP takes straight color in sRGB.
+    QImage straight = DeepImage::dithered(source).convertToFormat(QImage::Format_RGBA8888);
+    if (straight.colorSpace().isValid() && straight.colorSpace() != QColorSpace::SRgb)
+        straight.convertToColorSpace(QColorSpace::SRgb);
+    uint8_t *output = nullptr;
+    const size_t size = quality >= 1
+        ? WebPEncodeLosslessRGBA(straight.constBits(), width, height, int(straight.bytesPerLine()), &output)
+        : WebPEncodeRGBA(straight.constBits(), width, height, int(straight.bytesPerLine()), float(std::clamp(quality, 0.0, 1.0) * 100), &output);
+    if (size == 0 || !output) {
+        if (output) WebPFree(output);
+        if (error) *error = QStringLiteral("The image could not be encoded as WebP.");
+        return std::nullopt;
+    }
+    QByteArray bytes(reinterpret_cast<const char *>(output), qsizetype(size));
+    WebPFree(output);
+    int decodedWidth = 0, decodedHeight = 0;
+    uint8_t *decoded = WebPDecodeRGBA(reinterpret_cast<const uint8_t *>(bytes.constData()), size_t(bytes.size()), &decodedWidth, &decodedHeight);
+    if (!decoded) {
+        if (error) *error = QStringLiteral("The encoded WebP preview could not be decoded.");
+        return std::nullopt;
+    }
+    QImage preview = QImage(decoded, decodedWidth, decodedHeight, decodedWidth * 4, QImage::Format_RGBA8888)
+                         .convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    WebPFree(decoded);
+    preview.setColorSpace(QColorSpace::SRgb);
+    if (preview.width() > 8192 || preview.height() > 8192)
+        preview = preview.scaled(8192, 8192, Qt::KeepAspectRatio, Qt::SmoothTransformation);
+    return JpegResult{std::move(bytes), std::move(preview)};
 }
 
 std::optional<JpegResult> ImageExporter::jpeg(const QImage &source, int quality, const QColor &matte,

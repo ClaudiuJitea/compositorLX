@@ -3280,6 +3280,9 @@ void TestProjectFormat::testLayerEffectsUIInteractions()
     QVERIFY(addEffectBtn->menu());
     auto actions = addEffectBtn->menu()->actions();
     QVERIFY(!actions.isEmpty());
+    // Fill comes first since 1.9.3 (mac bae2e81); this test adds a Stroke.
+    actions.erase(std::remove_if(actions.begin(), actions.end(), [](QAction *a) { return !a->text().startsWith(QStringLiteral("Stroke")); }), actions.end());
+    QVERIFY(!actions.isEmpty());
 
     // Schedule dialog interaction for triggering Add Effect (Stroke):
     // Modify a dialog control (spin box) and test OK
@@ -5671,17 +5674,17 @@ void TestProjectFormat::testSection7PSDImport()
         QVERIFY(!PSDReader::read(fix.build(), res, &error));
         QVERIFY(error.contains(QStringLiteral("version")));
 
-        // Unsupported depth 16-bit
+        // Unsupported depth 32-bit (16-bit imports since mac ebeff47)
         fix = TestPSDFixture{};
-        fix.depth = 16;
+        fix.depth = 32;
         QVERIFY(!PSDReader::read(fix.build(), res, &error));
-        QVERIFY(error.contains(QStringLiteral("8-bit RGB")));
+        QVERIFY(error.contains(QStringLiteral("8-bit and 16-bit")));
 
         // Unsupported color mode Lab (9)
         fix = TestPSDFixture{};
         fix.colorMode = 9;
         QVERIFY(!PSDReader::read(fix.build(), res, &error));
-        QVERIFY(error.contains(QStringLiteral("8-bit RGB")));
+        QVERIFY(error.contains(QStringLiteral("Only RGB and CMYK")));
 
         // Canvas width > 30,000
         fix = TestPSDFixture{};
@@ -10872,7 +10875,7 @@ void TestProjectFormat::testSection10RemappableKeyboardShortcuts()
 
         bad.clear();
         bad[QStringLiteral("Menus:Undo")] = QKeySequence(Qt::CTRL | Qt::Key_Comma);   // Preferences, as the GNOME HIG has it
-        QVERIFY(ShortcutManager::instance().validate(bad).contains(QStringLiteral("reserved for Preferences")));
+        QVERIFY(ShortcutManager::instance().validate(bad).contains(QStringLiteral("reserved for Settings")));
 
         // 2d: Duplicate assignment conflict
         bad.clear();

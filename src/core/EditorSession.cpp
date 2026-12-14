@@ -2745,8 +2745,11 @@ bool EditorSession::beginBrushStroke(const QPointF &documentPoint, const QColor 
     const QUuid id = layer->id;
     const int index = indexOf(id);
     if ((cloneSource || healMode >= 0) && paintingMask) return false;
-    // The Brush (paint and erase, on pixels or a mask) feathers like an airbrush; Clone, Healing and Blur don't.
-    const bool airbrush = !cloneSource && healMode < 0;
+    // The Brush (paint and erase, on pixels or a mask) feathers like an airbrush; Clone, Healing and Blur don't. The
+    // Pen and the Pencil are the Brush's too, and have edges of their own (mac 70d61be).
+    const BrushKind kind = !cloneSource && healMode < 0 ? brushKind : BrushKind::Airbrush;
+    const bool airbrush = !cloneSource && healMode < 0 && kind == BrushKind::Airbrush;
+    if (kind != BrushKind::Airbrush) hardness = 1;
     const double feather = airbrushFeather(airbrush, brushAntialiased, hardness);
     const double tipDiameter = diameter * (1 + .35 * feather);
     if (!restartingBrush_) beginEdit(paintingMask ? QStringLiteral("Paint Mask") : cloneSource ? QStringLiteral("Clone Stamp") : healMode == 3 ? QStringLiteral("Blur")
@@ -2825,9 +2828,15 @@ bool EditorSession::beginBrushStroke(const QPointF &documentPoint, const QColor 
                         maskValue, clonePixel ? *clonePixel - *pixel : QPointF(),
                         healMode, effectSeed, original, original, coverage, coverage, {}, {}, {}, {}};
     if(!paintingMask&&DeepImage::isDeep(editable.image)){brush_->deepBase=editable.image;editable.image=original;}
-    brush_->pressureStroke = !cloneSource && healMode < 0 && (penSize_ || penOpacity_);
-    // Anti-alias off is the Brush's alone (it paints and erases); a pencil is always hard (mac 1f1d84c).
-    brush_->pencil = !brushAntialiased && !cloneSource && healMode < 0;
+    brush_->pressureStroke = !cloneSource && healMode < 0 && kind == BrushKind::Airbrush && (penSize_ || penOpacity_);
+    // Anti-alias off is the Airbrush's alone (it paints and erases); a pencil is always hard (mac 1f1d84c).
+    brush_->pencil = !brushAntialiased && !cloneSource && healMode < 0 && kind == BrushKind::Airbrush;
+    brush_->kind = kind;
+    brush_->fromPen = penInput_;
+    // The paper's grain is the canvas's: pixel (0, 0) of the layer lies at its origin (mac lays it in the canvas's grid).
+    if (kind == BrushKind::Pencil && original.width() > 0 && original.height() > 0)
+        brush_->toothShift = -QPointF(placement.origin.x() * original.width() / std::max(1e-9, placement.size.width()),
+                                      placement.origin.y() * original.height() / std::max(1e-9, placement.size.height())).toPoint();
     if (brush_->pencil) brush_->hardness = 1;
     brush_->tipDiameter = tipDiameter;
     brush_->spacingFraction = .025 + .135 * feather;
@@ -3081,6 +3090,279 @@ static void restoreCoverage(QImage &destination, const QImage &settled, const QR
         std::copy_n(settled.constScanLine(y) + rect.left(), rect.width(), destination.scanLine(y) + rect.left());
 }
 
+// The chords of the centripetal curve from `start` to `end`, each with where it begins and ends along it, 0 to 1
+// (mac BrushStroke.curvePieces; smoothBrushCurve without the places).
+static void brushCurvePieces(const QPointF &before, const QPointF &start, const QPointF &end, const QPointF &after,
+                             const std::function<void(const QPointF &, const QPointF &, double, double)> &piece)
+{
+    const auto knot = [](double t, const QPointF &a, const QPointF &b) { return t + std::max(.0001, std::sqrt(QLineF(a, b).length())); };
+    const double t0 = 0, t1 = knot(t0, before, start), t2 = knot(t1, start, end), t3 = knot(t2, end, after);
+    const auto mix = [](const QPointF &a, const QPointF &b, double ta, double tb, double t) { return a * ((tb - t) / (tb - ta)) + b * ((t - ta) / (tb - ta)); };
+    const auto point = [&](double u) {
+        if (u <= 0) return start;
+        if (u >= 1) return end;
+        const double t = t1 + (t2 - t1) * u;
+        const QPointF a = mix(before, start, t0, t1, t), b = mix(start, end, t1, t2, t), c = mix(end, after, t2, t3, t);
+        return mix(mix(a, b, t0, t2, t), mix(b, c, t1, t3, t), t1, t2, t);
+    };
+    const auto subdivide = [&](auto &&self, const QPointF &a, const QPointF &b, double lo, double hi, int depth) -> void {
+        const QPointF delta = b - a; const double lengthSquared = QPointF::dotProduct(delta, delta);
+        const auto error = [&](const QPointF &p) { const double u = lengthSquared > 0 ? std::clamp(QPointF::dotProduct(p - a, delta) / lengthSquared, 0.0, 1.0) : 0; return QLineF(p, a + delta * u).length(); };
+        const double mid = (lo + hi) / 2; const QPointF center = point(mid);
+        const double deviation = std::max({error(center), error(point((lo + mid) / 2)), error(point((mid + hi) / 2))});
+        if (deviation <= .2 || depth >= 10) { piece(a, b, lo, hi); return; }
+        self(self, a, center, lo, mid, depth + 1); self(self, center, b, mid, hi, depth + 1);
+    };
+    subdivide(subdivide, start, end, 0, 1, 0);
+}
+
+static double penSmoothstep(double x) { const double t = std::clamp(x, 0.0, 1.0); return t * t * (3 - 2 * t); }
+
+// A hard round tip laid from `from` to `to`, its radius going from r0 to r1 (in pixels), the strongest edge winning, on
+// `coverage` and, when given, `twin`.
+static QRect stampTaperedLine(QImage &coverage, QImage *twin, const QPointF &from, const QPointF &to, double r0, double r1)
+{
+    const double length = QLineF(from, to).length();
+    const int steps = std::max(1, qCeil(length / std::max(.35, std::min(r0, r1) * .12)));
+    QRect bounds;
+    for (int step = 0; step <= steps; ++step) {
+        const double t = double(step) / steps;
+        const QPointF point = from + (to - from) * t;
+        const double radius = std::max(.5, r0 + (r1 - r0) * t);
+        stampBrushCoverage(coverage, point, radius, 1);
+        if (twin) stampBrushCoverage(*twin, point, radius, 1);
+        bounds |= brushPathBounds(point, point, radius, coverage.size());
+    }
+    return bounds;
+}
+
+// The Pen's provisional and settled pieces, with their widths, tapered once the stroke's length is known (mac
+// BrushStroke.penSegment / penTaper). Lengths are in the layer's pixels, the Mac's in points: `pixelScale` converts.
+QRect EditorSession::layPenPieces(const QVector<BrushState::PenPiece> &settled, const QVector<BrushState::PenPiece> &tail,
+                                  std::optional<double> total)
+{
+    BrushState &b = *brush_;
+    const double scale = b.pixelScale, diameter = b.diameter;
+    const bool tapers = !b.fromPen;
+    const double endTaper = std::min(160.0, std::max(14.0, diameter * 6)) / scale, startTaper = endTaper * .4;
+    const auto taper = [&](double arc, std::optional<double> length) {
+        const double start = std::min(startTaper, length.value_or(b.penTravel) * .3);
+        double factor = 1;
+        if (start > 0) factor *= .25 + .75 * penSmoothstep(arc / start);
+        if (length) {
+            const double end = std::min(endTaper, *length * .45);
+            if (end > 0) factor *= .06 + .94 * std::pow(penSmoothstep((*length - arc) / end), .8);
+        }
+        return factor;
+    };
+    const double radius = b.tipDiameter / 2 / scale;
+    const auto widthScale = [&](double width) { return std::max(width, std::min(1.0, .5 / diameter)); };
+    const auto lay = [&](const BrushState::PenPiece &piece, std::optional<double> length, bool keep) {
+        double w0 = piece.w0, w1 = piece.w1;
+        if (tapers) { w0 *= taper(piece.arc0, length); w1 *= taper(piece.arc1, length); }
+        return keep ? stampTaperedLine(b.settledCoverage, &b.coverage, piece.a, piece.b, radius * widthScale(w0), radius * widthScale(w1))
+                    : stampTaperedLine(b.coverage, nullptr, piece.a, piece.b, radius * widthScale(w0), radius * widthScale(w1));
+    };
+    QRect dirty = b.tailBounds;
+    restoreCoverage(b.coverage, b.settledCoverage, b.tailBounds);
+    b.tailBounds = {};
+    for (const auto &piece : settled) dirty |= lay(piece, total, true);
+    for (const auto &piece : tail) b.tailBounds |= lay(piece, total ? total : std::optional<double>(tapers ? std::optional<double>(b.penTravel) : std::nullopt), false);
+    return dirty | b.tailBounds;
+}
+
+// The Pencil's graphite: each segment lays density along it by the distance travelled, divided by the tip's width, with
+// a solid tip and a narrow soft rim (mac MetalBrushCoverage pencilDensity / pencilProfile, 2684023's firm broad edge); a
+// click lays a pass's worth where the lead touched. The coverage shown is 1 − e^−density through the paper's grain.
+QRect EditorSession::layPencil(const QVector<QLineF> &settled, const QVector<QLineF> &tail)
+{
+    BrushState &b = *brush_;
+    const double scale = b.pixelScale;
+    // A pen's press sets how much graphite goes down, and a little of the width; a mouse's is a full press (mac
+    // BrushSettings.dynamics for the Pencil).
+    const double press = b.fromPen ? penPressure_ : 1;
+    const double strength = b.fromPen ? .15 + 1.6 * std::pow(press, 1.5) : 1;
+    const double radiusDocument = b.tipDiameter / 2 * (b.fromPen ? .7 + .3 * press : 1);
+    const double radius = std::max(.5, radiusDocument / scale);
+    const double edge = std::max(.8 * scale, std::min(.35 * radiusDocument, 2.5 + .08 * radiusDocument)) / scale;
+    const QSize size = b.coverage.size();
+    constexpr int tile = 128;
+    const auto profile = [&](double distanceSquared) { return std::clamp((radius - std::sqrt(distanceSquared)) / edge, 0.0, 1.0); };
+    // Density laid by one segment, into `add(x, y, amount)`.
+    const auto laySegment = [&](const QLineF &line, const std::function<void(int, int, float)> &add) {
+        const QRect area = brushPathBounds(line.p1(), line.p2(), radius + 1, size);
+        if (area.isEmpty()) return area;
+        const double length = line.length();
+        if (length < 1e-6) {
+            for (int y = area.top(); y <= area.bottom(); ++y) for (int x = area.left(); x <= area.right(); ++x) {
+                const double dx = x + .5 - line.x1(), dy = y + .5 - line.y1(), value = 1.25 * strength * profile(dx * dx + dy * dy);
+                if (value > 0) add(x, y, float(value));
+            }
+            return area;
+        }
+        // Integrated along the segment with the Mac's four-point Gauss–Legendre rule on each side of the projection.
+        const QPointF direction = (line.p2() - line.p1()) / length;
+        static constexpr double nodes[4] = {0.1834346425, 0.5255324099, 0.7966664774, 0.9602898565};
+        static constexpr double weights[4] = {0.3626837834, 0.3137066459, 0.2223810345, 0.1012285363};
+        for (int y = area.top(); y <= area.bottom(); ++y) for (int x = area.left(); x <= area.right(); ++x) {
+            const QPointF p(x + .5, y + .5);
+            const double projection = QPointF::dotProduct(p - line.p1(), direction);
+            const QPointF perpendicular = p - line.p1() - direction * projection;
+            const double perpendicularSquared = QPointF::dotProduct(perpendicular, perpendicular);
+            if (perpendicularSquared >= radius * radius) continue;
+            const double reach = std::sqrt(radius * radius - perpendicularSquared);
+            const double lo = std::max(0.0, projection - reach), hi = std::min(length, projection + reach);
+            if (hi <= lo) continue;
+            const double midpoint = (lo + hi) / 2, halfLength = (hi - lo) / 2;
+            double integral = 0;
+            for (int i = 0; i < 4; ++i) for (int side = -1; side <= 1; side += 2) {
+                const double a = midpoint + side * halfLength * nodes[i] - projection;
+                integral += weights[i] * profile(perpendicularSquared + a * a) / (2 * radius);
+            }
+            const double value = 1.25 * strength * integral * halfLength;
+            if (value > 0) add(x, y, float(value));
+        }
+        return area;
+    };
+    const auto settledAt = [&](int x, int y) -> float {
+        const auto found = b.pencilDensity.constFind((qint64(y / tile) << 32) | (x / tile));
+        return found == b.pencilDensity.constEnd() ? 0.f : found->at((y % tile) * tile + x % tile);
+    };
+    // Shows `density` over `area` through the grain: into `target` (and `twin`).
+    const auto show = [&](const QRect &area, const std::function<float(int, int)> &density, QImage &target, QImage *twin) {
+        if (area.isEmpty()) return;
+        std::vector<uint8_t> laid(size_t(area.width()) * area.height()), tooth(laid.size()), shown(laid.size());
+        for (int y = area.top(); y <= area.bottom(); ++y) for (int x = area.left(); x <= area.right(); ++x)
+            laid[size_t(y - area.top()) * area.width() + x - area.left()] = uint8_t(qRound(255 * (1 - std::exp(-std::min(20.f, density(x, y))))));
+        pencil_tooth(tooth.data(), area.width(), area.height(), area.left() - b.toothShift.x(), area.top() - b.toothShift.y());
+        pencil_through_tooth(laid.data(), size_t(area.width()), tooth.data(), shown.data(), size_t(area.width()), area.width(), area.height());
+        for (int y = area.top(); y <= area.bottom(); ++y) {
+            const uint8_t *row = shown.data() + size_t(y - area.top()) * area.width();
+            std::copy_n(row, area.width(), target.scanLine(y) + area.left());
+            if (twin) std::copy_n(row, area.width(), twin->scanLine(y) + area.left());
+        }
+    };
+    QRect dirty = b.tailBounds;
+    restoreCoverage(b.coverage, b.settledCoverage, b.tailBounds);
+    b.tailBounds = {};
+    QRect settledArea;
+    for (const QLineF &line : settled) settledArea |= laySegment(line, [&](int x, int y, float amount) {
+        QVector<float> &cells = b.pencilDensity[(qint64(y / tile) << 32) | (x / tile)];
+        if (cells.isEmpty()) cells.fill(0.f, tile * tile);
+        float &cell = cells[(y % tile) * tile + x % tile];
+        cell = std::min(20.f, cell + amount);
+    });
+    show(settledArea, settledAt, b.settledCoverage, &b.coverage);
+    dirty |= settledArea;
+    QRect tailArea;
+    for (const QLineF &line : tail) tailArea |= brushPathBounds(line.p1(), line.p2(), radius + 1, size);
+    if (!tailArea.isEmpty()) {
+        std::vector<float> extra(size_t(tailArea.width()) * tailArea.height(), 0.f);
+        for (const QLineF &line : tail) laySegment(line, [&](int x, int y, float amount) { extra[size_t(y - tailArea.top()) * tailArea.width() + x - tailArea.left()] += amount; });
+        show(tailArea, [&](int x, int y) { return settledAt(x, y) + extra[size_t(y - tailArea.top()) * tailArea.width() + x - tailArea.left()]; }, b.coverage, nullptr);
+        b.tailBounds = tailArea;
+    }
+    return dirty | tailArea;
+}
+
+// A new sample for the Pen or the Pencil (mac BrushStroke.advanceContinuous / advancePen): the dirty pixels.
+QRect EditorSession::advanceShapedBrush(const QPointF &pixel)
+{
+    BrushState &b = *brush_;
+    if (b.shapedFlushed) return {};
+    const double scale = b.pixelScale;
+    if (b.kind == BrushKind::Pencil) {
+        // Small wiggles in place lay nothing: graphite goes down for every bit of travel (2684023).
+        if (!b.samples.isEmpty() && QLineF(b.samples.constLast(), pixel).length() * scale < std::max(1.0, b.diameter * .06)) return {};
+        if (!b.samples.isEmpty() && b.samples.constLast() == pixel) return {};
+        b.samples.push_back(pixel);
+        if (b.samples.size() > 4) b.samples.removeFirst();
+        const int n = b.samples.size();
+        QVector<QLineF> settled;
+        if (n == 1) {
+            // The touch-down stays provisional: laid under a line going on from it, it would darken the start.
+            b.pencilTouchDown = pixel;
+            return layPencil({}, {QLineF(pixel, pixel)});
+        }
+        b.pencilTouchDown.reset();
+        if (n >= 3) brushCurvePieces(b.samples.at(std::max(0, n - 4)), b.samples.at(n - 3), b.samples.at(n - 2), pixel,
+                                     [&](const QPointF &a, const QPointF &c, double, double) { settled.push_back(QLineF(a, c)); });
+        return layPencil(settled, {QLineF(b.samples.at(n - 2), pixel)});
+    }
+    // The Pen: its width at this sample, a pen's pressure or, with a mouse, thinner as it moves faster, eased.
+    if (!b.penSamples.isEmpty() && b.penSamples.constLast() == pixel) return {};
+    const double step = b.penLast ? QLineF(*b.penLast, pixel).length() : 0;
+    const bool first = !b.penLast;
+    b.penLast = pixel;
+    b.penTravel += step;
+    double width;
+    if (b.fromPen) width = .12 + .88 * std::pow(penPressure_, 1.3);
+    else {
+        const double x = step * scale / std::max(b.diameter, 2.0);
+        const double target = 1 - .45 * penSmoothstep((x - .6) / (5 - .6));
+        b.penEase += (target - b.penEase) * (first ? 1 : .3);
+        width = b.penEase;
+    }
+    b.penSamples.push_back(pixel); b.penWidths.push_back(width); b.penArcs.push_back(b.penTravel);
+    if (b.penSamples.size() > 4) { b.penSamples.removeFirst(); b.penWidths.removeFirst(); b.penArcs.removeFirst(); }
+    const int n = b.penSamples.size();
+    using Piece = BrushState::PenPiece;
+    const auto curve = [&](int from, int to, int before, int after) {
+        QVector<Piece> pieces;
+        brushCurvePieces(b.penSamples.at(before), b.penSamples.at(from), b.penSamples.at(to), b.penSamples.at(after),
+                         [&](const QPointF &a, const QPointF &c, double lo, double hi) {
+            const auto mixed = [](double p, double q, double u) { return p + (q - p) * u; };
+            pieces.push_back({a, c, mixed(b.penWidths.at(from), b.penWidths.at(to), lo), mixed(b.penWidths.at(from), b.penWidths.at(to), hi),
+                              mixed(b.penArcs.at(from), b.penArcs.at(to), lo), mixed(b.penArcs.at(from), b.penArcs.at(to), hi)});
+        });
+        return pieces;
+    };
+    QVector<Piece> fresh;
+    if (n == 1) fresh = {{pixel, pixel, width, width, b.penTravel, b.penTravel}};
+    else if (n >= 3) fresh = curve(n - 3, n - 2, std::max(0, n - 4), n - 1);
+    const QVector<Piece> newest = n >= 2 ? QVector<Piece>{{b.penSamples.at(n - 2), pixel, b.penWidths.at(n - 2), width, b.penArcs.at(n - 2), b.penTravel}} : QVector<Piece>{};
+    if (b.fromPen) return layPenPieces(fresh, newest, std::nullopt);
+    // With a mouse, the last stretch and the start of a short stroke stay provisional, drawn tapering to the pointer as
+    // the stroke would end if let go here, so letting go changes nothing (c045cf4).
+    b.penPending += fresh;
+    QVector<Piece> settled;
+    const double endTaper = std::min(160.0, std::max(14.0, b.diameter * 6)) / scale, startTaper = endTaper * .4;
+    if (b.penTravel >= startTaper + endTaper) {
+        while (!b.penPending.isEmpty() && b.penPending.constFirst().arc1 < b.penTravel - endTaper) settled.push_back(b.penPending.takeFirst());
+    }
+    // The settled pieces keep the start's taper (it is known by now) and no end.
+    QRect dirty = layPenPieces(settled, {}, std::nullopt);
+    return dirty | layPenPieces({}, b.penPending + newest, b.penTravel);
+}
+
+// The end of a Pen or Pencil stroke: the last piece of its curve settled, and the Pen's tapers now its length is known.
+QRect EditorSession::flushShapedBrush()
+{
+    BrushState &b = *brush_;
+    b.shapedFlushed = true;
+    if (b.kind == BrushKind::Pencil) {
+        if (b.pencilTouchDown) { const QPointF dot = *b.pencilTouchDown; b.pencilTouchDown.reset(); return layPencil({QLineF(dot, dot)}, {}); }
+        const int n = b.samples.size();
+        if (n < 2) return layPencil({}, {});
+        QVector<QLineF> settled;
+        brushCurvePieces(b.samples.at(std::max(0, n - 3)), b.samples.at(n - 2), b.samples.at(n - 1), b.samples.at(n - 1),
+                         [&](const QPointF &a, const QPointF &c, double, double) { settled.push_back(QLineF(a, c)); });
+        return layPencil(settled, {});
+    }
+    const int n = b.penSamples.size();
+    QVector<BrushState::PenPiece> last;
+    if (n >= 2) brushCurvePieces(b.penSamples.at(std::max(0, n - 3)), b.penSamples.at(n - 2), b.penSamples.at(n - 1), b.penSamples.at(n - 1),
+                                 [&](const QPointF &a, const QPointF &c, double lo, double hi) {
+        const auto mixed = [](double p, double q, double u) { return p + (q - p) * u; };
+        last.push_back({a, c, mixed(b.penWidths.at(n - 2), b.penWidths.at(n - 1), lo), mixed(b.penWidths.at(n - 2), b.penWidths.at(n - 1), hi),
+                        mixed(b.penArcs.at(n - 2), b.penArcs.at(n - 1), lo), mixed(b.penArcs.at(n - 2), b.penArcs.at(n - 1), hi)});
+    });
+    if (b.fromPen) return layPenPieces(last, {}, std::nullopt);
+    const QVector<BrushState::PenPiece> settled = b.penPending + last;
+    b.penPending.clear();
+    return layPenPieces(settled, {}, b.penTravel);
+}
+
 std::optional<QPointF> EditorSession::smoothedBrushPoint(const QPointF &point)
 {
     if (!brushSmoothingEnabled_ || brushSmoothing_ <= 0.0 || !brushAnchor_) {
@@ -3183,8 +3465,9 @@ void EditorSession::continueBrushStrokeInternal(const QPointF &documentPoint)
         const double radiusValue = std::max(1.0, warp_->diameter / scale / 2.0); const int radius = qCeil(radiusValue);
         const double distance = QLineF(warp_->previousPixel, *target).length();
         // Smudge dabs come about a canvas pixel apart (a little more on a brush over 200 wide), so the steps run
-        // together into one smear rather than a row of echoes; Liquify's come a twentieth of the radius apart.
-        const double spacing = warp_->mode == 1 ? std::max(1.0, std::max(1.0, warp_->diameter * .005) / scale) : std::max(1.0, radiusValue * .05);
+        // together into one smear rather than a row of echoes; Liquify's come every hundred and twenty-fifth of the brush
+        // (mac 93a96fa: at a fortieth a big brush moved the pixels in visible jumps).
+        const double spacing = warp_->mode == 1 ? std::max(1.0, std::max(1.0, warp_->diameter * .005) / scale) : std::max(1.0, radiusValue * .016);
         if (distance < spacing) return;
         const int steps = qCeil(distance / spacing);
         QPointF previous = warp_->previousPixel;
@@ -3321,6 +3604,27 @@ void EditorSession::continueBrushStrokeInternal(const QPointF &documentPoint)
             brush_->settledCoverage = expand(brush_->settledCoverage);
             brush_->previousPixel += *offset;
             for (QPointF &point : brush_->samples) point += *offset;
+            for (QPointF &point : brush_->penSamples) point += *offset;
+            for (auto &piece : brush_->penPending) { piece.a += *offset; piece.b += *offset; }
+            if (brush_->penLast) *brush_->penLast += *offset;
+            if (brush_->pencilTouchDown) *brush_->pencilTouchDown += *offset;
+            brush_->toothShift += *offset;
+            if (!brush_->pencilDensity.isEmpty()) {
+                // The graphite moves with the pixels: tiles are laid again at their new place.
+                constexpr int tile = 128;
+                QHash<qint64, QVector<float>> moved;
+                for (auto it = brush_->pencilDensity.cbegin(); it != brush_->pencilDensity.cend(); ++it) {
+                    const int tx = int(it.key() & 0xffffffff), ty = int(it.key() >> 32);
+                    for (int y = 0; y < tile; ++y) for (int x = 0; x < tile; ++x) {
+                        const float value = it.value().at(y * tile + x); if (value == 0) continue;
+                        const int nx = tx * tile + x + offset->x(), ny = ty * tile + y + offset->y();
+                        QVector<float> &cells = moved[(qint64(ny / tile) << 32) | (nx / tile)];
+                        if (cells.isEmpty()) cells.fill(0.f, tile * tile);
+                        cells[(ny % tile) * tile + nx % tile] = value;
+                    }
+                }
+                brush_->pencilDensity = std::move(moved);
+            }
             brush_->tailBounds.translate(*offset); brush_->dirtyPixels.translate(*offset);
             if (document_->selection) brush_->selectionCoverage = selectionCoverageForLayer(layer,layer.image.size(),document_->selection);
         }
@@ -3335,7 +3639,10 @@ void EditorSession::continueBrushStrokeInternal(const QPointF &documentPoint)
     const double spacing = softDabSpacing(radius, brush_->spacingFraction);
     QRect dirty = brush_->dirtyPixels;
     brush_->dirtyPixels = {};
-    if (brush_->pressureStroke) {
+    brush_->pixelScale = scale;
+    if (brush_->kind != BrushKind::Airbrush) {
+        dirty |= advanceShapedBrush(*current);
+    } else if (brush_->pressureStroke) {
         const QPointF first = brush_->samples.isEmpty() ? *current : brush_->previousPixel;
         const double distance = QLineF(first, *current).length();
         const int steps = std::max(1, int(std::ceil(distance / std::max(.5, radius * .08))));
@@ -3483,7 +3790,17 @@ bool EditorSession::endBrushStroke()
     brushPointer_.reset();
     brushSmoothingEnabled_ = false;
 
-    if (document_ && brush_->samples.size() >= 2) {
+    if (document_ && brush_->kind != BrushKind::Airbrush) {
+        const int index = indexOf(brush_->layerId);
+        const QPointF lastPixel = brush_->kind == BrushKind::Pen ? (brush_->penSamples.isEmpty() ? brush_->previousPixel : brush_->penSamples.constLast())
+                                                                  : (brush_->samples.isEmpty() ? brush_->previousPixel : brush_->samples.constLast());
+        brush_->dirtyPixels |= flushShapedBrush();
+        if (index >= 0) {
+            const Layer &layer = document_->layers.at(index);
+            const LayerTransform placement = brush_->mask ? layer.maskPlacement.value_or(layer.transform) : layer.transform;
+            continueBrushStrokeInternal(pixelToDocument(placement, brush_->original.size()).map(lastPixel));
+        }
+    } else if (document_ && brush_->samples.size() >= 2) {
         const int index = indexOf(brush_->layerId);
         if (index >= 0) {
             const Layer &layer = document_->layers.at(index);
@@ -5062,6 +5379,8 @@ bool EditorSession::setLayerEffects(const QUuid &id, const LayerEffects &effects
 
     beginEdit(historyName.isEmpty() ? QStringLiteral("Layer Effects") : historyName);
     document_->layers[idx].effects = newEffects;
+    // Fill is a version 24 effect (mac bae2e81); the edit's undo puts the older version back.
+    if (newEffects && newEffects->fill) document_->formatVersion = std::max(document_->formatVersion, 24);
     endEdit();
     return true;
 }
@@ -5071,7 +5390,13 @@ bool EditorSession::addLayerEffect(const QUuid &id, LayerEffectKind kind)
     if (!document_ || !canEditEffects()) return false;
     const int idx = indexOf(id);
     if (idx < 0 || idx >= document_->layers.size()) return false;
-    LayerEffects eff = document_->layers[idx].effects.value_or(LayerEffects());
+    const LayerEffects eff = withAddedEffect(document_->layers[idx].effects.value_or(LayerEffects()), kind);
+    const QString name = QStringLiteral("Add ") + layerEffectKindToString(kind);
+    return setLayerEffects(id, eff, name);
+}
+
+LayerEffects EditorSession::withAddedEffect(LayerEffects eff, LayerEffectKind kind)
+{
     eff.setEnabled(kind, true);
     switch (kind) {
     case LayerEffectKind::Stroke:
@@ -5118,9 +5443,11 @@ bool EditorSession::addLayerEffect(const QUuid &id, LayerEffectKind kind)
             eff.innerGlow = s;
         }
         break;
+    case LayerEffectKind::Fill:
+        if (!eff.fill) eff.fill = FillEffect();
+        break;
     }
-    const QString name = QStringLiteral("Add ") + layerEffectKindToString(kind);
-    return setLayerEffects(id, eff, name);
+    return eff;
 }
 
 bool EditorSession::toggleLayerEffect(const QUuid &id, LayerEffectKind kind)
@@ -5179,6 +5506,7 @@ bool EditorSession::copyLayerEffect(LayerEffectKind kind, const QUuid &sourceId,
     case LayerEffectKind::InnerShadow: dstEffects.innerShadow = srcLayer.effects->innerShadow; break;
     case LayerEffectKind::OuterGlow: dstEffects.outerGlow = srcLayer.effects->outerGlow; break;
     case LayerEffectKind::InnerGlow: dstEffects.innerGlow = srcLayer.effects->innerGlow; break;
+    case LayerEffectKind::Fill: dstEffects.fill = srcLayer.effects->fill; break;
     }
     return setLayerEffects(targetId, dstEffects, QStringLiteral("Copy ") + layerEffectKindToString(kind));
 }

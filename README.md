@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.7.6.4-blue"></a>
+  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.9.3-blue"></a>
   <img alt="License" src="https://img.shields.io/badge/license-MIT-5b8def">
   <img alt="Qt" src="https://img.shields.io/badge/Qt-6.5+-41CD52">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86__64-orange">
@@ -22,23 +22,26 @@
 
 ## What's new
 
+**0.9.3: synced with macOS Compositor 1.9.3.**
+- **MCP control.** AI apps such as ChatGPT's Codex, Claude and Claude Code can work in the editor you see: make and open projects, add layers, text and shapes, paint, adjust, mask, preview, export and save, all in the normal undo history. Turn it on in the new **Edit › Settings…** and connect each app with one click ([how it works](docs/mcp.md)).
+- **Pen and Pencil brushes.** The Pen lays tapered ink that thins with speed (and follows pen pressure). The Pencil draws graphite on paper grain and builds up as you go over it.
+- **Fill as a layer effect.** Fade a layer's own pixels and keep its stroke, glow and shadow, so you can make outlined or glowing text. Photoshop files bring their layer effects with them.
+- **Export as WebP**, lossy or lossless, with transparency.
+- **16-bit Photoshop files** import at 16 bits, including ZIP-compressed channels. Layered PSD export uses less memory.
+- **Curves** colors each channel, and **Reset all** resets every channel. A filter's panel has its own undo (Ctrl+Z).
+- Up and Down arrows step every number field (Shift steps by ten), a crosshair while placing a light, and a lighter light theme.
+
+<p align="center">
+  <img src="docs/screenshots/fill-effect.jpg" alt="Outlined, glowing text over an aurora: a text layer with Fill at 0%, a stroke and an outer glow, with the Effects panel open on Fill" width="920">
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/mcp-settings.jpg" alt="A pen and pencil sketch drawn through MCP, with Settings › General showing Allow MCP control and Connect buttons for ChatGPT, Claude and Claude Code" width="920">
+</p>
+
 **0.7.6.4: an Ubuntu theme and a complete light theme.**
 - View › Theme › Ubuntu: Ubuntu's grays, rounded menus with a gray highlight, and orange pill-shaped OK and Save buttons.
 - The light theme now reaches the rulers, the Levels, Curves and Camera Raw graphs, and the checkerboard behind layer thumbnails.
-
-**0.7.6.3: live distort and easier text.**
-- Distort shows the result live while you drag a corner.
-- Distorted text stays sharp, even when stretched larger.
-- Ctrl on a transform handle distorts instead of selecting the layer below.
-- A Color swatch and an Edit Text button on the Type bar; the color picker recolors text while you type it.
-- Letters show their final color while you type.
-
-**0.7.6.2: smooth painting on large pictures.**
-- Brush, Eraser, Clone Stamp, Healing, Blur, Smudge and Liquify no longer stutter: each dab takes under a millisecond.
-- While you paint, the canvas redraws only what the stroke changed, at about 60 frames a second on a 24-megapixel picture.
-- Gradient drags are twice as fast.
-- Tool shortcuts (S for Clone Stamp, B, E…) work after typing in a number field.
-- A clearer eyedropper cursor and icon.
 
 **0.7.6: synced with macOS Compositor 1.7.6.**
 - **Movie layers.** Import MOV and MP4 files, play them with sound, scrub them on the canvas, grab any frame as a still layer, and relink a moved movie. Projects link to the movie instead of copying it.
@@ -52,16 +55,17 @@
 
 ## Features
 
-- **Layers**: folders, 24 blend modes, clipping, layer and folder masks, layer styles, live adjustment and filter layers, Align and Distribute.
+- **Layers**: folders, 24 blend modes, clipping, layer and folder masks, layer styles (including Fill), live adjustment and filter layers, Align and Distribute.
 - **Transforms**: non-destructive move, scale, rotate, flip and distort, with snapping, rulers, guides and on-canvas distances.
 - **Shapes and text**: editable rectangles, ellipses and lines, and inline text with per-letter fonts and colors.
 - **Selections**: marquee, lasso, magic wand, Color Range and content-aware fill.
-- **Painting**: brush and pencil, eraser, healing, clone, smudge, blur, Liquify, gradients and pen pressure.
+- **Painting**: airbrush, pen and pencil brushes, eraser, healing, clone, smudge, blur, Liquify, gradients and pen pressure.
 - **Adjustments and filters**: Levels, Curves, Hue/Saturation, a full Camera Raw filter, blurs, Sharpen, Reduce Noise, Lens Effects, **Rim Light**, **Volumetric Light** and more, most as adjustment layers. **Remove Background** and depth run on local AI models.
 - **GIFs and movies**: animated GIF layers with a frame timeline and GIF export. MOV/MP4 movie layers with playback and scrubbing.
-- **Files**: `.comp` projects shared with the macOS app, PSD import and layered PSD export, SVG, PDF, Camera RAW, HEIC, WebP, EXR, PNG, JPEG and TIFF. 16-bit, HDR and CMYK.
+- **Files**: `.comp` projects shared with the macOS app, PSD import (8- and 16-bit, with layer effects) and layered PSD export, SVG, PDF, Camera RAW, HEIC, WebP import and export, EXR, PNG, JPEG and TIFF. 16-bit, HDR and CMYK.
 - **Fast**: a Vulkan renderer for the canvas and filters, with every CPU core as fallback ([GPU notes](docs/GPU_ROLLOUT.md)).
-- **Linux-native**: dark, light or system theme, HiDPI, Wayland, custom shortcuts and Search Commands (Ctrl+F).
+- **AI apps**: MCP control for ChatGPT's Codex, Claude and Claude Code ([docs](docs/mcp.md)).
+- **Linux-native**: dark, light, Ubuntu or system theme, HiDPI, Wayland, custom shortcuts and Search Commands (Ctrl+F).
 
 <p align="center">
   <img src="docs/screenshots/new-filters.jpg" alt="Before and after: Volumetric Light adds sunbeams and haze to a forest path; Rim Light catches the edges of a red maple leaf" width="920">
@@ -73,11 +77,11 @@ Download the [AppImage or Debian package](https://github.com/ClaudiuJitea/compos
 
 ```sh
 # AppImage: everything bundled
-chmod +x CompositorLX-0.7.6.4-x86_64.AppImage
-./CompositorLX-0.7.6.4-x86_64.AppImage
+chmod +x CompositorLX-0.9.3-x86_64.AppImage
+./CompositorLX-0.9.3-x86_64.AppImage
 
 # Debian / Ubuntu: use apt, which installs the libraries it needs (dpkg -i doesn't)
-sudo apt install ./compositorlx_0.7.6.4_amd64.deb
+sudo apt install ./compositorlx_0.9.3_amd64.deb
 ```
 
 A Vulkan driver is optional; without one the CPU renders everything. Verify downloads with `sha256sum --check SHA256SUMS`.
@@ -87,7 +91,7 @@ A Vulkan driver is optional; without one the CPU renders everything. Verify down
 ```sh
 sudo apt install qt6-base-dev qt6-image-formats-plugins qt6-multimedia-dev libheif-dev libraw-dev zlib1g-dev \
     libopenexr-dev libimath-dev liblcms2-dev libjpeg-dev libtiff-dev liblensfun-dev liblensfun-data-v1 \
-    libpoppler-qt6-dev libgif-dev libvulkan-dev libavformat-dev libavcodec-dev libswscale-dev cmake ninja-build
+    libpoppler-qt6-dev libgif-dev libwebp-dev libvulkan-dev libavformat-dev libavcodec-dev libswscale-dev cmake ninja-build
 
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
@@ -99,6 +103,7 @@ The first configure downloads a checksum-pinned ONNX Runtime and the U²-Net mod
 
 ## Version history
 
+- **0.9.3**: macOS 1.9.3 sync. MCP control and Settings, Pen and Pencil, the Fill effect and PSD layer effects, WebP export, 16-bit PSD import ([details](docs/UPSTREAM_SYNC_1.9.3.md)).
 - **0.7.6.4**: Ubuntu theme; the light theme reaches rulers, graphs and thumbnails.
 - **0.7.6.3**: live distort, sharp distorted text, Type bar color swatch and Edit Text.
 - **0.7.6.2**: smooth painting on large pictures, working tool shortcuts, a new eyedropper.
@@ -114,4 +119,4 @@ All releases: [releases page](https://github.com/ClaudiuJitea/compositorLX/relea
 
 MIT. CompositorLX is a Linux port of [Compositor](https://github.com/robbietilton/Compositor) by Wonder Assembly LLC, whose pixel kernels are in `vendor/compositor-rendering/`. PDF rendering uses Poppler (GPL-2.0-or-later), so binaries linked with it are distributed under GPL-2.0-or-later; giflib, FFmpeg, ONNX Runtime and U²-Net keep their own licenses (notices in `packaging/licenses/`).
 
-Screenshots: *Bluebells Suspended In Time* and *Red Acer* by mendhak from the Ubuntu wallpapers ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). The edited versions and the movie made from *Red Acer* are shared under the same license. The editor renders them itself with `tools/ReadmeShots.cpp`.
+Screenshots: *Bluebells Suspended In Time* and *Red Acer* by mendhak, and *Big Dipper* by mizuno-as, from the Ubuntu wallpapers ([CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). The edited versions and the movie made from *Red Acer* are shared under the same license. The editor renders them itself with `tools/ReadmeShots.cpp`.

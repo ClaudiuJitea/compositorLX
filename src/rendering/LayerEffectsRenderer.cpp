@@ -394,11 +394,14 @@ std::pair<QImage, double> LayerEffectsRenderer::render(const QImage &image, cons
         QImage outside(canvasSize,QImage::Format_RGBA32FPx4_Premultiplied);outside.fill(Qt::transparent);
         QImage own(canvasSize,outside.format());own.fill(Qt::transparent);{QPainter p(&own);p.drawImage(placedRect,shown);}
         const auto shape=coverage(shown,placedRect,canvasSize,0);
+        // Fill, as the 8-bit path below: what each interior effect leaves of the pixels.
+        const double fillOpacity=visible.fillOpacity();const QImage pixels=fillOpacity<1?own.copy():QImage();
+        std::vector<float> kept(fillOpacity<1?size_t(width)*height:0,1.0f);
         const auto fill=[&](QImage &target,double red,double green,double blue,double opacity,const std::vector<float> &cov,bool inside){
             uchar *bits=target.bits();const qsizetype stride=target.bytesPerLine();
             #pragma omp parallel for schedule(static)
             for(int y=0;y<height;++y){auto *row=reinterpret_cast<float *>(bits+y*stride);for(int x=0;x<width;++x){const int i=y*width+x;if(cov[i]<=0)continue;const double t=std::clamp(opacity*cov[i]/(inside&&shape[i]>0?shape[i]:1),0.0,1.0);float *p=row+x*4;
-                if(inside){p[0]=float(p[0]*(1-t)+red*p[3]*t);p[1]=float(p[1]*(1-t)+green*p[3]*t);p[2]=float(p[2]*(1-t)+blue*p[3]*t);}
+                if(inside){if(!kept.empty()&&&target==&own)kept[size_t(i)]*=float(1-t);p[0]=float(p[0]*(1-t)+red*p[3]*t);p[1]=float(p[1]*(1-t)+green*p[3]*t);p[2]=float(p[2]*(1-t)+blue*p[3]*t);}
                 else{p[0]=float(red*t+p[0]*(1-t));p[1]=float(green*t+p[1]*(1-t));p[2]=float(blue*t+p[2]*(1-t));p[3]=float(t+p[3]*(1-t));}
             }}
         };
@@ -408,6 +411,9 @@ std::pair<QImage, double> LayerEffectsRenderer::render(const QImage &image, cons
         if(visible.colorOverlay){const auto &e=*visible.colorOverlay;fill(own,e.red,e.green,e.blue,e.opacity,shape,true);}
         if(visible.innerGlow){const auto &e=*visible.innerGlow;fill(own,e.red,e.green,e.blue,e.opacity,innerGlowCoverage(shown,placedRect,canvasSize,e),true);}
         if(visible.innerShadow){const auto &e=*visible.innerShadow;fill(own,e.red,e.green,e.blue,e.opacity,innerCoverage(shown,placedRect,canvasSize,e),true);}
+        if(fillOpacity<1){uchar *bits=own.bits();const qsizetype stride=own.bytesPerLine();
+            #pragma omp parallel for schedule(static)
+            for(int y=0;y<height;++y){auto *row=reinterpret_cast<float *>(bits+y*stride);const auto *base=reinterpret_cast<const float *>(pixels.constScanLine(y));for(int x=0;x<width;++x){const float faded=kept[size_t(y)*width+x]*float(1-fillOpacity);if(faded<=0)continue;for(int c=0;c<3;++c)row[x*4+c]=std::max(0.0f,row[x*4+c]-base[x*4+c]*faded);row[x*4+3]*=1-faded;}}}
         if(visible.stroke&&visible.stroke->inside){const auto &e=*visible.stroke;fill(own,e.red,e.green,e.blue,e.opacity,strokeCoverage(shown,placedRect,canvasSize,e),true);}
         {QPainter p(&outside);p.drawImage(0,0,own);}return {outside.convertToFormat(DeepImage::canonical(image).format()),inset};
     }
@@ -478,6 +484,11 @@ std::pair<QImage, double> LayerEffectsRenderer::render(const QImage &image, cons
     QImage outside = context;
     context.fill(Qt::transparent);
     { QPainter p(&context); p.drawImage(placedRect, shown); }
+    // Fill (mac bae2e81 MetalLayerEffects compose): the pixels as placed, and how much of them each interior effect
+    // leaves showing, so the pixels alone can fade while the effects laid on them keep their strength.
+    const double fillOpacity = visible.fillOpacity();
+    const QImage pixels = fillOpacity < 1 ? context.copy() : QImage();
+    std::vector<float> kept(fillOpacity < 1 ? size_t(width) * height : 0, 1.0f);
     const auto recolor = [&](const QColor &color, double opacity, const std::vector<float> &cov) {
         const auto shape = coverage(shown, placedRect, canvasSize, 0.0);
         uchar *bits = context.bits(); // writable here, on one thread; the rows run on all cores
@@ -489,6 +500,7 @@ std::pair<QImage, double> LayerEffectsRenderer::render(const QImage &image, cons
                 const int i=y*width+x;
                 if (shape[i]<=0) continue;
                 const double a=std::clamp(opacity*cov[i]/shape[i],0.0,1.0);
+                if (!kept.empty()) kept[size_t(i)] *= float(1 - a);
                 const QRgb src=row[x];
                 row[x]=qRgba(qRound(qRed(src)*(1-a)+color.redF()*qAlpha(src)*a),
                              qRound(qGreen(src)*(1-a)+color.greenF()*qAlpha(src)*a),
@@ -516,6 +528,26 @@ std::pair<QImage, double> LayerEffectsRenderer::render(const QImage &image, cons
         const auto insideShadow = innerCoverage(shown, placedRect, canvasSize, *visible.innerShadow);
         const QColor col = QColor::fromRgbF(visible.innerShadow->red, visible.innerShadow->green, visible.innerShadow->blue);
         recolor(col, visible.innerShadow->opacity, insideShadow);
+    }
+
+    // Fill fades only the pixels: the effects laid on them stay, so at 0% they are all that is left, kept to the
+    // layer's shape (Photoshop's Fill opacity).
+    if (fillOpacity < 1) {
+        uchar *bits = context.bits(); const qsizetype stride = context.bytesPerLine();
+        #pragma omp parallel for schedule(static)
+        for (int y = 0; y < height; ++y) {
+            auto *row = reinterpret_cast<QRgb *>(bits + y * stride);
+            const auto *own = reinterpret_cast<const QRgb *>(pixels.constScanLine(y));
+            for (int x = 0; x < width; ++x) {
+                const float faded = kept[size_t(y) * width + x] * float(1 - fillOpacity);
+                if (faded <= 0) continue;
+                const QRgb source = row[x], pixel = own[x];
+                row[x] = qRgba(std::clamp(qRound(qRed(source) - qRed(pixel) * faded), 0, 255),
+                               std::clamp(qRound(qGreen(source) - qGreen(pixel) * faded), 0, 255),
+                               std::clamp(qRound(qBlue(source) - qBlue(pixel) * faded), 0, 255),
+                               std::clamp(qRound(qAlpha(source) * (1 - faded)), 0, 255));
+            }
+        }
     }
 
     // 8. Inside Stroke

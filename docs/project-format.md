@@ -1,8 +1,8 @@
-# CompositorLX project formats 1–17
+# CompositorLX project formats 1–24
 
 The schema reference is Compositor's `docs/project-format.md`. A `.comp` project is a directory containing `manifest.json` and `images/` assets. Layers are stored bottom to top. The working space is sRGB; layer transforms and optional text, shapes, effects, masks, and adjustment metadata stay separate from source pixels.
 
-CompositorLX reads versions 1–23 and 27, as the macOS app does (27 was written by builds of the macOS GIF branch; it passes every later-version rule and is saved again as 17). Any other version is refused with "This project uses format version N. This app supports versions 1–23 and 27." Existing projects keep their version until an edit requires a later feature. Version promotion belongs to the edit's undo step. Saving does not silently discard unsupported metadata.
+CompositorLX reads versions 1–24 and 27, as the macOS app does (27 was written by builds of the macOS GIF branch; it is read as 17, so it cannot carry a movie or a Fill effect, and is saved again as 17). Any other version is refused with "This project uses format version N. This app supports versions 1–24 and 27." Existing projects keep their version until an edit requires a later feature. Version promotion belongs to the edit's undo step. Saving does not silently discard unsupported metadata.
 
 | Version | Added capability |
 | --- | --- |
@@ -46,4 +46,6 @@ Version 22 lets a rectangle or ellipse carry an inside stroke on its `shape` sty
 
 Version 23 adds an optional movie link with a read-only sandbox bookmark, duration and playhead in seconds. The layer image stores the selected frame. Relinking restores scrubbing when the original movie is unavailable.
 
-On Linux, a movie layer's `bookmark` names the movie's path in the same `book` layout macOS uses (the path components under key `0x1004`), without a sandbox scope. CompositorLX reads the path out of a bookmark either app wrote; macOS can't open a bookmark without its scope, and offers Relink for it, as it does for a movie that has moved. A version 23 manifest is the only one that may carry `movie`, on a layer with an image, not a folder or a GIF, with `duration` above 0 and `seconds` within it.
+On Linux, a movie layer's `bookmark` names the movie's path in the same `book` layout macOS uses (the path components under key `0x1004`), without a sandbox scope. CompositorLX reads the path out of a bookmark either app wrote; macOS can't open a bookmark without its scope, and offers Relink for it, as it does for a movie that has moved. A version 23 or 24 manifest may carry `movie`, on a layer with an image, not a folder or a GIF, with `duration` above 0 and `seconds` within it.
+
+Version 24 adds a `fill` record to a layer's `effects`: `opacity` (0–1) and the optional `enabled` every effect has. It fades the layer's own pixels to that opacity and leaves its other effects as they are, as Photoshop's Fill opacity does: a color overlay, inner glow and inner shadow stay at their own strength, kept to the layer's shape, so at 0 only the effects show. Files declaring versions 1–23 (or 27) cannot contain it, and older app builds reject v24 rather than drawing the pixels the fill hides. LX writes 24 only when a fill is present (adding one is the edit that raises the version); other projects keep their version.

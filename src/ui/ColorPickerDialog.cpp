@@ -138,7 +138,10 @@ void ColorPickerDialog::setCurrentColor(const QColor &color)
 {
     if (!color.isValid()) return;
     hsb_.setRGB(color.toRgb());
+    // A sample refreshes every field, the one being typed in too, so it shows what was sampled (mac d1c7983).
+    sampling_ = true;
     changed();
+    sampling_ = false;
 }
 
 void ColorPickerDialog::setCanvasSamplingHint(bool shown) { hint_->setVisible(shown); }
@@ -160,7 +163,7 @@ void ColorPickerDialog::syncControls()
     syncing_ = true;
     const QColor c = currentColor();
     red_->setValue(c.red()); green_->setValue(c.green()); blue_->setValue(c.blue());
-    if (!hex_->hasFocus() && !typingHex_) hex_->setText(palette::hex(c));
+    if (sampling_ || (!hex_->hasFocus() && !typingHex_)) hex_->setText(palette::hex(c));
     QPixmap swatch(64, 64); QPainter p(&swatch);
     p.fillRect(0, 0, 64, 32, c); p.fillRect(0, 32, 64, 32, original_);
     p.setPen(QColor(0, 0, 0, 150)); p.drawRect(0, 0, 63, 63);

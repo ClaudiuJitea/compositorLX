@@ -1,0 +1,590 @@
+// MCP control (mac 1.9.3 EditorAutomation): the editor's side of `compositor-lx --mcp`. Requests come over a socket only
+// this user can open, one at a time, and are done in the window the person sees, each an ordinary undo step.
+
+#include "ui/MainWindow.h"
+
+#include "io/AdjustmentJson.h"
+#include "io/ProjectReader.h"
+#include "io/ProjectWriter.h"
+#include "rendering/LayerRenderer.h"
+#include "ui/CanvasWidget.h"
+#include "ui/McpCompanion.h"
+#include "ui/McpConnect.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QBuffer>
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QPainter>
+#include <QPushButton>
+#include <QTabBar>
+#include <QTimer>
+#include <QToolButton>
+
+#include <cmath>
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace compositor {
+
+namespace {
+
+struct Failure { QString message; };
+[[noreturn]] void fail(const QString &message) { throw Failure{message}; }
+Failure busy() { return Failure{QObject::tr("Finish the current editor operation and make sure a project is open.")}; }
+
+double number(const QJsonObject &args, const QString &key)
+{
+    const QJsonValue value = args.value(key);
+    if (!value.isDouble() || !std::isfinite(value.toDouble()) || std::abs(value.toDouble()) > 1'000'000) fail(QObject::tr("Invalid %1.").arg(key));
+    return value.toDouble();
+}
+
+int dimension(const QJsonObject &args, const QString &key)
+{
+    const double value = number(args, key);
+    if (value != std::round(value) || value < 1 || value > 30000) fail(QObject::tr("Invalid canvas %1.").arg(key));
+    return int(value);
+}
+
+QUuid identifier(const QJsonObject &args, const QString &key)
+{
+    const QUuid id = QUuid::fromString(args.value(key).toString());
+    if (id.isNull()) fail(QObject::tr("Invalid %1.").arg(key));
+    return id;
+}
+
+QColor color(const QJsonObject &args)
+{
+    const QString hex = args.value(QStringLiteral("color")).toString();
+    bool ok = false;
+    const uint value = hex.mid(1).toUInt(&ok, 16);
+    if (hex.size() != 7 || !hex.startsWith(QLatin1Char('#')) || !ok) fail(QObject::tr("Use #RRGGBB for color."));
+    return QColor((value >> 16) & 255, (value >> 8) & 255, value & 255);
+}
+
+void validateName(const QString &name)
+{
+    if (name.trimmed().isEmpty() || name.toUtf8().size() > 1024) fail(QObject::tr("Layer name must contain between 1 and 1024 bytes."));
+}
+
+QJsonObject merged(const QJsonObject &base, const QJsonObject &updates)
+{
+    QJsonObject result = base;
+    for (auto it = updates.begin(); it != updates.end(); ++it) {
+        if (result.value(it.key()).isObject() && it.value().isObject()) result.insert(it.key(), merged(result.value(it.key()).toObject(), it.value().toObject()));
+        else result.insert(it.key(), it.value());
+    }
+    return result;
+}
+
+QString kindOf(const Layer &layer)
+{
+    if (layer.group) return QStringLiteral("group");
+    if (!layer.adjustment.isEmpty()) return QStringLiteral("adjustment");
+    if (layer.movie) return QStringLiteral("video");
+    if (layer.gif) return QStringLiteral("gif");
+    if (layer.text) return QStringLiteral("text");
+    if (layer.shapeStyle || !layer.shape.isEmpty()) return QStringLiteral("shape");
+    return QStringLiteral("pixel");
+}
+
+QJsonObject layerJson(const Layer &layer)
+{
+    const LayerTransform &t = layer.transform;
+    QJsonValue textStyle = QJsonValue::Null;
+    if (layer.text) {
+        const TextStyle &s = *layer.text;
+        textStyle = QJsonObject{{QStringLiteral("content"), s.content}, {QStringLiteral("fontName"), s.fontName}, {QStringLiteral("fontSize"), s.fontSize},
+                                {QStringLiteral("red"), s.red}, {QStringLiteral("green"), s.green}, {QStringLiteral("blue"), s.blue},
+                                {QStringLiteral("alignment"), textAlignmentToString(s.alignment)}, {QStringLiteral("tracking"), s.tracking},
+                                {QStringLiteral("leading"), s.leading}};
+    }
+    return {{QStringLiteral("id"), layer.id.toString(QUuid::WithoutBraces).toUpper()}, {QStringLiteral("name"), layer.name},
+            {QStringLiteral("parent_id"), layer.parentId ? QJsonValue(layer.parentId->toString(QUuid::WithoutBraces).toUpper()) : QJsonValue::Null},
+            {QStringLiteral("visible"), layer.visible}, {QStringLiteral("kind"), kindOf(layer)}, {QStringLiteral("opacity"), layer.opacity},
+            {QStringLiteral("blend_mode"), blendModeToString(layer.blendMode)}, {QStringLiteral("has_mask"), !layer.mask.isNull()},
+            {QStringLiteral("transform"), QJsonObject{{QStringLiteral("x"), t.origin.x()}, {QStringLiteral("y"), t.origin.y()},
+                                                      {QStringLiteral("width"), t.size.width()}, {QStringLiteral("height"), t.size.height()},
+                                                      {QStringLiteral("rotation"), t.rotation}, {QStringLiteral("flip_x"), t.flipX},
+                                                      {QStringLiteral("flip_y"), t.flipY}}},
+            // Every setting, as the project file has it (mac EditorAutomation.populated).
+            {QStringLiteral("adjustment"), layer.adjustment.isEmpty() ? QJsonValue::Null : QJsonValue(completedAdjustmentJson(layer.adjustment))},
+            {QStringLiteral("text_style"), textStyle},
+            {QStringLiteral("shape_style"), layer.shape.isEmpty() ? QJsonValue::Null : QJsonValue(layer.shape)}};
+}
+
+// A file written next to `destination` and linked into place, which fails if anything is there by then: never over a file.
+void writeNew(const QString &destination, const std::function<bool(const QString &)> &write)
+{
+    const QString partial = destination + QStringLiteral(".partial-") + QString::number(QCoreApplication::applicationPid());
+    QFile::remove(partial);
+    if (!write(partial)) { QFile::remove(partial); fail(QObject::tr("Compositor couldn’t write %1.").arg(QFileInfo(destination).fileName())); }
+    const bool linked = ::link(QFile::encodeName(partial).constData(), QFile::encodeName(destination).constData()) == 0;
+    QFile::remove(partial);
+    if (!linked) fail(QObject::tr("The destination already exists. Choose a new path."));
+}
+
+} // namespace
+
+void MainWindow::startMcpServer()
+{
+    if (mcpServer_) return;
+    const QString path = mcp::socketPath();
+    if (path.isEmpty()) return;
+    // Another CompositorLX already answers there: it keeps the AI apps.
+    QLocalSocket probe;
+    probe.connectToServer(path);
+    if (probe.waitForConnected(200)) { probe.abort(); return; }
+    QLocalServer::removeServer(path);
+    auto *server = new QLocalServer(this);
+    server->setSocketOptions(QLocalServer::UserAccessOption);
+    if (!server->listen(path)) { delete server; return; }
+    mcpServer_ = server;
+    connect(server, &QLocalServer::newConnection, this, [this, server] {
+        while (QLocalSocket *socket = server->nextPendingConnection()) {
+            connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+            // Only this user's programs: the socket's permissions say so, and so must the peer.
+            ucred peer{}; socklen_t size = sizeof peer;
+            if (::getsockopt(int(socket->socketDescriptor()), SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != ::getuid()) {
+                socket->abort();
+                continue;
+            }
+            connect(socket, &QLocalSocket::readyRead, this, [this, socket] {
+                if (socket->property("answered").toBool() || !socket->canReadLine()) {
+                    if (socket->bytesAvailable() > 256 * 1024) socket->abort();
+                    return;
+                }
+                socket->setProperty("answered", true);
+                const QJsonDocument parsed = QJsonDocument::fromJson(socket->readLine());
+                const QPointer<QLocalSocket> guard(socket);
+                const QJsonObject reply = parsed.isObject() ? mcpPerform(parsed.object()) : QJsonObject{{QStringLiteral("error"), tr("Invalid request.")}};
+                if (!guard) return;
+                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+                socket->flush();
+                socket->disconnectFromServer();
+            });
+        }
+    });
+}
+
+QUuid MainWindow::mcpTabId(int index)
+{
+    QUuid id = tabs_->tabData(index).toUuid();
+    if (id.isNull()) { id = QUuid::createUuid(); tabs_->setTabData(index, id); }
+    return id;
+}
+
+QJsonObject MainWindow::mcpProject(int index)
+{
+    const EditorSession &session = index == currentTab_ ? session_ : workspaceTabs_.at(index);
+    const std::shared_ptr<Document> &document = session.document();
+    QJsonArray layers, adjustments, blends;
+    if (document) for (const Layer &layer : document->layers) layers.append(layerJson(layer));
+    for (int kind = 0; kind <= int(AdjustmentKind::ReduceNoise); ++kind) adjustments.append(adjustmentKindToString(AdjustmentKind(kind)));
+    for (int mode = 0; mode <= int(BlendMode::Luminosity); ++mode) blends.append(blendModeToString(BlendMode(mode)));
+    int frames = 0;
+    if (document && document->activeLayerId)
+        for (const Layer &layer : document->layers) if (layer.id == *document->activeLayerId && layer.gif) frames = int(layer.gif->frames.size());
+    QString title = tabs_->tabText(index);
+    title.remove(QStringLiteral(" •"));
+    return {{QStringLiteral("id"), mcpTabId(index).toString(QUuid::WithoutBraces).toUpper()}, {QStringLiteral("title"), title},
+            {QStringLiteral("modified"), session.isModified()},
+            {QStringLiteral("canvas"), document ? QJsonValue(QJsonObject{{QStringLiteral("width"), document->canvasSize.width()},
+                                                                          {QStringLiteral("height"), document->canvasSize.height()},
+                                                                          {QStringLiteral("resolution"), document->resolution}}) : QJsonValue::Null},
+            {QStringLiteral("active_layer_id"), document && document->activeLayerId
+                 ? QJsonValue(document->activeLayerId->toString(QUuid::WithoutBraces).toUpper()) : QJsonValue::Null},
+            {QStringLiteral("layers"), layers}, {QStringLiteral("adjustment_kinds"), adjustments}, {QStringLiteral("blend_modes"), blends},
+            {QStringLiteral("gif_frame_count"), frames}};
+}
+
+QVector<MainWindow::McpCommand> MainWindow::mcpCommands()
+{
+    updateCommandStates();
+    QVector<McpCommand> commands;
+    const QStringList menus = {tr("Image"), tr("Layer"), tr("Select"), tr("Filter"), tr("View")};
+    const auto clean = [](QString text) { return text.remove(QLatin1Char('&')).trimmed(); };
+    std::function<void(QMenu *, const QString &, bool)> walk = [&](QMenu *menu, const QString &path, bool enabled) {
+        for (QAction *action : menu->actions()) {
+            if (action->isSeparator() || !action->isVisible() || action->text().isEmpty()) continue;
+            const QString title = path + QStringLiteral(" › ") + clean(action->text());
+            if (action->menu()) walk(action->menu(), title, enabled && action->isEnabled());
+            else commands.push_back({title, QPointer<QAction>(action), {}, enabled && action->isEnabled()});
+        }
+    };
+    for (QAction *top : menuBar()->actions())
+        if (top->menu() && menus.contains(clean(top->text()))) walk(top->menu(), clean(top->text()), top->isEnabled());
+    // The tools, as the rail has them (mac CommandPaletteEntry.tools).
+    if (QWidget *rail = findChild<QWidget *>(QStringLiteral("toolRailTools")))
+        for (QToolButton *button : rail->findChildren<QToolButton *>()) {
+            const QString name = button->toolTip().section(QStringLiteral(" ("), 0, 0);
+            if (!name.isEmpty()) commands.push_back({tr("Tools › %1").arg(name), {}, QPointer<QToolButton>(button), button->isEnabled()});
+        }
+    return commands;
+}
+
+QJsonObject MainWindow::mcpPerform(const QJsonObject &request)
+{
+    if (mcpHandling_) return {{QStringLiteral("error"), tr("Compositor is handling another request. Try again when it finishes.")}};
+    mcpHandling_ = true;
+    QJsonObject reply;
+    try {
+        const QString action = request.value(QStringLiteral("action")).toString();
+        if (action.isEmpty() || !request.value(QStringLiteral("arguments")).isObject()) fail(tr("Invalid request."));
+        mcpAuthorize();
+        reply = mcpRun(action, request.value(QStringLiteral("arguments")).toObject(), request.value(QStringLiteral("input")).toString(),
+                       request.value(QStringLiteral("output")).toString());
+    } catch (const Failure &failure) {
+        reply = {{QStringLiteral("error"), failure.message}};
+    }
+    mcpHandling_ = false;
+    return reply;
+}
+
+void MainWindow::mcpAuthorize()
+{
+    if (mcp::access() == mcp::Access::Undecided) {
+        if (QApplication::activeModalWidget() || canvas_->editorInteractionBlocked()) fail(tr("Close the current dialog and try the MCP request again."));
+        QMessageBox box(QMessageBox::Question, tr("Allow MCP control?"),
+                        tr("Local MCP clients can view and edit open projects, import media, and save or export your work. "
+                           "You can change this in Settings › General."), QMessageBox::NoButton, this);
+        box.setObjectName(QStringLiteral("mcpAccessPrompt"));
+        QPushButton *deny = box.addButton(tr("Don’t Allow"), QMessageBox::RejectRole);
+        QPushButton *allow = box.addButton(tr("Allow"), QMessageBox::AcceptRole);
+        box.setEscapeButton(deny);
+        raise(); activateWindow();
+        box.exec();
+        if (mcp::access() == mcp::Access::Undecided) {
+            if (box.clickedButton() == allow) mcp::setAccess(mcp::Access::Allowed);
+            else if (box.clickedButton() == deny) mcp::setAccess(mcp::Access::Denied);
+        }
+    }
+    if (mcp::access() != mcp::Access::Allowed) fail(tr("MCP control is off. Enable Allow MCP control in Compositor › Settings › General."));
+}
+
+QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, const QString &input, const QString &output)
+{
+    const bool canSwitch = !QApplication::activeModalWidget() && !canvas_->editorInteractionBlocked();
+    const auto result = [](const QJsonObject &value) { return QJsonObject{{QStringLiteral("result"), value}}; };
+    const auto tabIndexOf = [this](const QUuid &id) {
+        for (int i = 0; i < tabs_->count(); ++i) if (mcpTabId(i) == id) return i;
+        return -1;
+    };
+
+    if (action == QLatin1String("list_projects")) {
+        stashCurrentTab();
+        QJsonArray projects;
+        for (int i = 0; i < tabs_->count(); ++i) {
+            const QJsonObject project = mcpProject(i);
+            projects.append(QJsonObject{{QStringLiteral("id"), project.value(QStringLiteral("id"))}, {QStringLiteral("title"), project.value(QStringLiteral("title"))},
+                                        {QStringLiteral("active"), i == currentTab_}, {QStringLiteral("modified"), project.value(QStringLiteral("modified"))},
+                                        {QStringLiteral("has_document"), !project.value(QStringLiteral("canvas")).isNull()}});
+        }
+        return result({{QStringLiteral("projects"), projects}});
+    }
+    if (action == QLatin1String("new_project")) {
+        if (!canSwitch) throw busy();
+        const int width = dimension(args, QStringLiteral("width")), height = dimension(args, QStringLiteral("height"));
+        // The window's one empty tab takes it, as an opened project does; otherwise a tab of its own.
+        if (!(workspaceTabs_.size() == 1 && !document_)) installInNewTab(EditorSession(), nextUntitledTitle());
+        session_.createDocument(width, height, true);
+        setStartPanelShown(false);
+        updateCommandStates(); syncDocumentViews();
+        return result(mcpProject(currentTab_));
+    }
+    if (action == QLatin1String("open_project")) {
+        if (!canSwitch) throw busy();
+        if (input.isEmpty() || QFileInfo(input).suffix().toLower() != QLatin1String("comp")) fail(tr("Attach a .comp project to open."));
+        if (!openProject(input)) fail(tr("Compositor couldn’t open the project."));
+        return result(mcpProject(currentTab_));
+    }
+    if (action == QLatin1String("select_project")) {
+        if (!canSwitch) throw busy();
+        const int index = tabIndexOf(identifier(args, QStringLiteral("project_id")));
+        if (index < 0) fail(tr("Project tab was not found."));
+        if (index != currentTab_) { tabs_->setCurrentIndex(index); activateTab(index); }
+        return result(mcpProject(currentTab_));
+    }
+
+    const int target = tabIndexOf(identifier(args, QStringLiteral("project_id")));
+    if (target < 0) fail(tr("No project has that ID. Call list_projects for the open ones."));
+    if (target != currentTab_) fail(tr("That project isn't the active tab. Call select_project before editing."));
+    if (action == QLatin1String("get_project")) return result(mcpProject(currentTab_));
+    if (action == QLatin1String("list_commands")) {
+        QJsonArray list;
+        for (const McpCommand &command : mcpCommands())
+            list.append(QJsonObject{{QStringLiteral("id"), command.title}, {QStringLiteral("title"), command.title}, {QStringLiteral("enabled"), command.enabled}});
+        return result({{QStringLiteral("commands"), list}});
+    }
+    if (!canSwitch || !document_) throw busy();
+    finishInlineText();
+    const std::shared_ptr<Document> document = document_;
+    const auto layerCount = document->layers.size();
+    const auto finish = [&] { updateCommandStates(); syncDocumentViews(); return result(mcpProject(currentTab_)); };
+
+    if (action == QLatin1String("import_media")) {
+        if (input.isEmpty()) fail(tr("Attach a file to import."));
+        QSet<QUuid> before;
+        for (const Layer &layer : document_->layers) before.insert(layer.id);
+        importImageFiles({input});
+        QJsonArray inserted;
+        if (document_) for (const Layer &layer : document_->layers) if (!before.contains(layer.id)) inserted.append(layerJson(layer));
+        if (inserted.isEmpty()) fail(tr("No layer was imported into this tab."));
+        return result({{QStringLiteral("layers"), inserted}});
+    }
+    if (action == QLatin1String("save_project")) {
+        if (document_->projectPath.isEmpty()) fail(tr("Use save_project_copy to write an untitled project."));
+        if (!saveProject(true)) fail(tr("The project wasn’t saved."));
+        return result(mcpProject(currentTab_));
+    }
+    if (action == QLatin1String("save_project_copy")) {
+        if (output.isEmpty() || QFileInfo::exists(output)) fail(tr("The destination already exists. Choose a new path."));
+        Document copy = *document_;
+        try { ProjectWriter::save(copy, output); } catch (const std::exception &error) { fail(QString::fromUtf8(error.what())); }
+        return result({{QStringLiteral("completed"), true}, {QStringLiteral("path"), output}});
+    }
+    if (action == QLatin1String("export_png") || action == QLatin1String("preview")) {
+        const QImage image = LayerRenderer::flattened(*document_);
+        if (image.isNull()) fail(tr("The canvas is too large to allocate for export."));
+        if (action == QLatin1String("export_png")) {
+            if (output.isEmpty()) fail(tr("Choose a .png path inside an existing directory."));
+            writeNew(output, [&image](const QString &path) { return image.convertToFormat(QImage::Format_ARGB32).save(path, "PNG"); });
+            return result({{QStringLiteral("completed"), true}, {QStringLiteral("path"), output}});
+        }
+        const QImage preview = std::max(image.width(), image.height()) > 960
+            ? image.scaled(960, 960, Qt::KeepAspectRatio, Qt::SmoothTransformation) : image;
+        QByteArray png; QBuffer buffer(&png); buffer.open(QIODevice::WriteOnly);
+        preview.convertToFormat(QImage::Format_ARGB32).save(&buffer, "PNG");
+        return {{QStringLiteral("image"), QString::fromLatin1(png.toBase64())}};
+    }
+    if (action == QLatin1String("add_layer")) {
+        if (layerCount >= 10000) fail(tr("The document has reached its layer limit."));
+        const QString name = args.value(QStringLiteral("name")).toString();
+        if (args.contains(QStringLiteral("name"))) validateName(name);
+        const QString kind = args.value(QStringLiteral("kind")).toString(QStringLiteral("pixel"));
+        if (kind != QLatin1String("pixel") && kind != QLatin1String("group")) fail(tr("Use pixel or group for kind."));
+        session_.beginEdit(kind == QLatin1String("pixel") ? tr("New Blank Layer") : tr("New Group"));
+        if (kind == QLatin1String("pixel")) session_.addBlankLayer(); else session_.addGroup();
+        if (!name.isEmpty() && document_->activeLayerId) session_.renameLayer(*document_->activeLayerId, name.trimmed());
+        session_.endEdit();
+        return finish();
+    }
+    if (action == QLatin1String("add_text")) {
+        const QString content = args.value(QStringLiteral("text")).toString();
+        if (layerCount >= 10000 || content.trimmed().isEmpty()) fail(tr("Provide non-empty text and a canvas with room for a layer."));
+        const QColor fill = color(args);
+        TextStyle style;
+        style.content = content;
+        style.fontName = QApplication::font().family();
+        if (args.contains(QStringLiteral("font"))) {
+            const QString font = args.value(QStringLiteral("font")).toString();
+            if (font.toUtf8().size() > 200) fail(tr("Font name is too long."));
+            style.fontName = font;
+        }
+        style.fontSize = number(args, QStringLiteral("font_size"));
+        style.red = fill.redF(); style.green = fill.greenF(); style.blue = fill.blueF();
+        const QPointF origin(number(args, QStringLiteral("x")), number(args, QStringLiteral("y")));
+        if (!session_.addText(style, QRectF(origin, QSizeF(0, 0)), false, false, false, false) || document_->layers.size() != layerCount + 1)
+            fail(tr("Compositor couldn’t create the text layer."));
+        return finish();
+    }
+    if (action == QLatin1String("add_shape")) {
+        if (layerCount >= 10000) fail(tr("The document has reached its layer limit."));
+        const QString kind = args.value(QStringLiteral("kind")).toString();
+        if (kind != QLatin1String("rectangle") && kind != QLatin1String("ellipse")) fail(tr("Use rectangle or ellipse for kind."));
+        const QRectF rect(number(args, QStringLiteral("x")), number(args, QStringLiteral("y")), dimension(args, QStringLiteral("width")), dimension(args, QStringLiteral("height")));
+        if (rect.width() * rect.height() > 30000.0 * 30000.0) fail(tr("The shape is too large."));
+        if (!session_.addShape(kind == QLatin1String("ellipse") ? ShapeKind::Ellipse : ShapeKind::Rectangle, rect, color(args))
+            || document_->layers.size() != layerCount + 1) fail(tr("Compositor couldn’t create the shape layer."));
+        return finish();
+    }
+    if (action == QLatin1String("run_command")) {
+        const QString id = args.value(QStringLiteral("command_id")).toString();
+        for (const McpCommand &command : mcpCommands()) {
+            if (command.title != id || !command.enabled) continue;
+            // Run once this request is answered: a panel it opens waits for the person, and the answer mustn't.
+            const bool waiting = command.action && command.action->text().contains(QChar(0x2026));
+            if (command.action) QTimer::singleShot(0, command.action, &QAction::trigger);
+            else if (command.button) QTimer::singleShot(0, command.button, &QToolButton::click);
+            if (waiting) { raise(); activateWindow(); }
+            return result({{QStringLiteral("started"), true}, {QStringLiteral("command"), command.title}, {QStringLiteral("waiting_for_person"), waiting}});
+        }
+        fail(tr("That editor command is unavailable. Call list_commands to get the current IDs."));
+    }
+    if (action == QLatin1String("select_layer") || action == QLatin1String("edit_layer") || action == QLatin1String("delete_layer")
+        || action == QLatin1String("duplicate_layer") || action == QLatin1String("move_layer")) {
+        const QUuid id = identifier(args, QStringLiteral("layer_id"));
+        int index = -1;
+        for (int i = 0; i < document_->layers.size(); ++i) if (document_->layers.at(i).id == id) index = i;
+        if (index < 0) fail(tr("Layer was not found."));
+        const Layer layer = document_->layers.at(index);
+        if (action == QLatin1String("select_layer")) session_.selectLayer(id);
+        else if (action == QLatin1String("edit_layer")) {
+            Layer updated = layer;
+            if (args.contains(QStringLiteral("name"))) { validateName(args.value(QStringLiteral("name")).toString()); updated.name = args.value(QStringLiteral("name")).toString().trimmed(); }
+            if (args.value(QStringLiteral("visible")).isBool()) updated.visible = args.value(QStringLiteral("visible")).toBool();
+            if (args.contains(QStringLiteral("opacity"))) {
+                const double amount = number(args, QStringLiteral("opacity"));
+                if (amount < 0 || amount > 1) fail(tr("Opacity must be between 0 and 1."));
+                updated.opacity = amount;
+            }
+            if (args.contains(QStringLiteral("blend_mode"))) {
+                const std::optional<BlendMode> mode = blendModeFromString(args.value(QStringLiteral("blend_mode")).toString());
+                if (layer.group || !mode) fail(tr("Blend mode must be listed in get_project and applies to non-group layers."));
+                updated.blendMode = *mode;
+            }
+            if (args.value(QStringLiteral("transform")).isObject()) {
+                const QJsonObject fields = args.value(QStringLiteral("transform")).toObject();
+                if (layer.group || !layer.adjustment.isEmpty() || layer.maskPlacement)
+                    fail(tr("Use the editor to transform groups, adjustment layers, or layers with independently placed masks."));
+                LayerTransform t = layer.transform;
+                if (fields.contains(QStringLiteral("x"))) t.origin.setX(number(fields, QStringLiteral("x")));
+                if (fields.contains(QStringLiteral("y"))) t.origin.setY(number(fields, QStringLiteral("y")));
+                if (fields.contains(QStringLiteral("width"))) t.size.setWidth(number(fields, QStringLiteral("width")));
+                if (fields.contains(QStringLiteral("height"))) t.size.setHeight(number(fields, QStringLiteral("height")));
+                if (fields.contains(QStringLiteral("rotation"))) t.rotation = number(fields, QStringLiteral("rotation"));
+                if (fields.value(QStringLiteral("flip_x")).isBool()) t.flipX = fields.value(QStringLiteral("flip_x")).toBool();
+                if (fields.value(QStringLiteral("flip_y")).isBool()) t.flipY = fields.value(QStringLiteral("flip_y")).toBool();
+                if (!t.isValid()) fail(tr("Invalid layer transform."));
+                updated.transform = t;
+            }
+            session_.beginEdit(tr("Edit Layer"));
+            document_->layers[index] = updated;
+            session_.endEdit();
+        } else if (action == QLatin1String("delete_layer")) {
+            const bool source = std::any_of(document_->layers.begin(), document_->layers.end(), [&](const Layer &other) { return other.maskSourceId == id; });
+            if (layer.group || source) fail(tr("Delete groups and live mask sources in the editor to review their dependent layers."));
+            session_.selectLayer(id);
+            session_.deleteActiveLayer();
+        } else if (action == QLatin1String("duplicate_layer")) {
+            session_.duplicateLayers({id});
+        } else {
+            const QString direction = args.value(QStringLiteral("direction")).toString();
+            if (direction != QLatin1String("up") && direction != QLatin1String("down")) fail(tr("Use up or down for direction."));
+            session_.selectLayer(id);
+            session_.moveActiveLayer(direction == QLatin1String("up") ? 1 : -1);
+        }
+        return finish();
+    }
+    if (action == QLatin1String("add_adjustment")) {
+        const QString kind = args.value(QStringLiteral("kind")).toString();
+        if (!adjustmentKindFromString(kind)) fail(tr("Unknown adjustment. See adjustment_kinds in get_project."));
+        if (layerCount >= 10000) fail(tr("The document has reached its layer limit."));
+        session_.addAdjustment(kind);
+        return finish();
+    }
+    if (action == QLatin1String("set_adjustment")) {
+        const QUuid id = identifier(args, QStringLiteral("layer_id"));
+        const Layer *layer = nullptr;
+        for (const Layer &candidate : document_->layers) if (candidate.id == id) layer = &candidate;
+        if (!layer || layer->adjustment.isEmpty() || !args.value(QStringLiteral("settings")).isObject())
+            fail(tr("Select an adjustment layer and provide a settings object."));
+        const QJsonObject old = layer->adjustment;
+        const QJsonObject value = merged(completedAdjustmentJson(old), args.value(QStringLiteral("settings")).toObject());
+        if (value.value(QStringLiteral("kind")) != old.value(QStringLiteral("kind"))) fail(tr("Invalid setting for \"kind\"."));
+        if (const QString problem = ProjectReader::adjustmentProblem(value, ProjectWriter::currentVersion); !problem.isEmpty())
+            fail(tr("Invalid settings for this adjustment: %1").arg(problem));
+        session_.updateAdjustment(id, value, tr("Edit %1").arg(old.value(QStringLiteral("kind")).toString()));
+        return finish();
+    }
+    if (action == QLatin1String("set_selection")) {
+        const QString mode = args.value(QStringLiteral("mode")).toString();
+        if (mode == QLatin1String("all")) session_.selectAll();
+        else if (mode == QLatin1String("none")) session_.deselect();
+        else if (mode == QLatin1String("rectangle")) {
+            const QRectF bounds(number(args, QStringLiteral("x")), number(args, QStringLiteral("y")), number(args, QStringLiteral("width")), number(args, QStringLiteral("height")));
+            if (bounds.width() <= 0 || bounds.height() <= 0 || !QRectF(QPointF(0, 0), QSizeF(document_->canvasSize)).intersects(bounds))
+                fail(tr("The rectangle must overlap the canvas and have positive dimensions."));
+            QImage mask(document_->canvasSize, QImage::Format_Grayscale8);
+            mask.fill(0);
+            QPainter painter(&mask); painter.setRenderHint(QPainter::Antialiasing); painter.fillRect(bounds, Qt::white); painter.end();
+            session_.replaceSelection(mask, tr("Select Rectangle"));
+        } else fail(tr("Use all, none, or rectangle for mode."));
+        return finish();
+    }
+    if (action == QLatin1String("invert_pixels")) {
+        if (!session_.activeLayer()) fail(tr("Select a pixel layer first."));
+        session_.invertActiveLayerPixels();
+        return finish();
+    }
+    if (action == QLatin1String("brush_stroke")) {
+        const QJsonArray samples = args.value(QStringLiteral("points")).toArray();
+        const Layer *active = session_.activeLayer();
+        if (!session_.canPaint() || !active || active->movie || samples.isEmpty() || samples.size() > 256)
+            fail(tr("Select a paintable layer or mask and provide between 1 and 256 brush points."));
+        QVector<QPointF> points;
+        for (const QJsonValue &sample : samples) points.push_back(QPointF(number(sample.toObject(), QStringLiteral("x")), number(sample.toObject(), QStringLiteral("y"))));
+        const double diameter = number(args, QStringLiteral("diameter")), hardness = number(args, QStringLiteral("hardness")), opacity = number(args, QStringLiteral("opacity"));
+        const QRectF reach = QRectF(QPointF(0, 0), QSizeF(document_->canvasSize)).adjusted(-diameter, -diameter, diameter, diameter);
+        if (diameter < 1 || diameter > 2000 || hardness < 0 || hardness > 1 || opacity < 0.01 || opacity > 1
+            || !std::all_of(points.begin(), points.end(), [&](const QPointF &p) { return reach.contains(p); }))
+            fail(tr("Brush settings are out of range or a point is too far outside the canvas."));
+        const QColor fill = color(args);
+        const QString brush = args.value(QStringLiteral("brush")).toString(QStringLiteral("airbrush"));
+        const EditorSession::BrushKind kind = brush == QLatin1String("pen") ? EditorSession::BrushKind::Pen
+            : brush == QLatin1String("pencil") ? EditorSession::BrushKind::Pencil : EditorSession::BrushKind::Airbrush;
+        if (brush != QLatin1String("airbrush") && brush != QLatin1String("pen") && brush != QLatin1String("pencil")) fail(tr("Use airbrush, pen, or pencil for brush."));
+        const EditorSession::BrushKind previous = session_.brushKind;
+        session_.brushKind = kind;
+        session_.setPenInput(1.0, false, false, false);
+        const bool began = session_.beginBrushStroke(points.first(), fill, diameter, hardness, opacity);
+        if (began) {
+            for (qsizetype i = 1; i < points.size(); ++i) session_.continueBrushStroke(points.at(i));
+            session_.endBrushStroke();
+        }
+        session_.brushKind = previous;
+        if (!began) fail(session_.paintRefusal().isEmpty() ? tr("The brush couldn’t paint here.") : session_.paintRefusal());
+        canvas_->invalidateDocument();
+        return finish();
+    }
+    if (action == QLatin1String("add_mask")) {
+        session_.addLayerMask(args.value(QStringLiteral("reveal")).toBool(true));
+        return finish();
+    }
+    if (action == QLatin1String("undo")) {
+        if (!session_.canUndo()) fail(tr("There is nothing to undo."));
+        session_.undo();
+        canvas_->invalidateDocument();
+        return finish();
+    }
+    if (action == QLatin1String("redo")) {
+        if (!session_.canRedo()) fail(tr("There is nothing to redo."));
+        session_.redo();
+        canvas_->invalidateDocument();
+        return finish();
+    }
+    if (action == QLatin1String("select_gif_frame")) {
+        const Layer *active = session_.activeLayer();
+        const int frame = args.value(QStringLiteral("frame")).toInt();
+        if (!active || !active->gif || frame < 1 || frame > active->gif->frames.size())
+            fail(tr("Select a GIF layer and supply a valid one-based frame number."));
+        session_.selectGifFrame(active->gif->frames.at(frame - 1).index);
+        canvas_->invalidateDocument();
+        return finish();
+    }
+    if (action == QLatin1String("set_gif_delay")) {
+        const Layer *active = session_.activeLayer();
+        if (!active || !active->gif) fail(tr("Select a GIF layer first."));
+        const QJsonValue milliseconds = args.value(QStringLiteral("milliseconds"));
+        std::optional<int> uniform;
+        if (!milliseconds.isNull()) {
+            const double delay = number(args, QStringLiteral("milliseconds"));
+            if (delay < 20 || delay > 655350) fail(tr("The delay must be between 20 and 655350 milliseconds."));
+            uniform = int(std::lround(delay));
+        }
+        if (!session_.setGifTiming(uniform)) fail(tr("The delay must be between 20 and 655350 milliseconds."));
+        return finish();
+    }
+    fail(tr("Unknown Compositor operation."));
+}
+
+} // namespace compositor

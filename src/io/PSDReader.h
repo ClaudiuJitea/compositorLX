@@ -55,6 +55,9 @@ public:
     // Exposed for tests: Photoshop's 'levl' / 'hue2' adjustment blocks, and a mask patch placed on a layer's grid.
     static std::optional<QJsonObject> levelsAdjustment(const QByteArray &data);
     static std::optional<QJsonObject> hueSaturationAdjustment(const QByteArray &data);
+    // One channel's bytes (compression 0 raw, 1 PackBits, 2 ZIP, 3 ZIP with prediction), `bytesPerSample` to a pixel.
+    static bool decodeChannel(int compression, int width, int height, const QByteArray &data, int bytesPerSample,
+                              QVector<quint8> &plane, QString *error = nullptr);
     static QImage maskOnLayerGrid(const QImage &patch, const QRectF &maskBounds, quint8 maskDefault,
                                   const QRectF &layerPlacement, const QSize &layerGrid);
 };

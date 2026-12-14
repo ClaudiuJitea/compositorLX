@@ -108,14 +108,13 @@ void MainWindow::populateLayerContextMenu(QMenu &menu)
         effectsAct->setObjectName(QStringLiteral("layerMenuEffects"));
         connect(effectsAct, &QAction::triggered, this, [this]() { layerEffectsDialog(); });
         auto *addMenu = menu.addMenu(tr("Add Effect"));
-        for (LayerEffectKind kind : {LayerEffectKind::Stroke, LayerEffectKind::DropShadow, LayerEffectKind::ColorOverlay,
+        for (LayerEffectKind kind : {LayerEffectKind::Fill, LayerEffectKind::Stroke, LayerEffectKind::DropShadow, LayerEffectKind::ColorOverlay,
                                      LayerEffectKind::InnerShadow, LayerEffectKind::OuterGlow, LayerEffectKind::InnerGlow}) {
             auto *act = addMenu->addAction(layerEffectKindToString(kind) + QStringLiteral("…"));
             connect(act, &QAction::triggered, this, [this, kind]() {
                 if (!document_ || !document_->activeLayerId) return;
                 const QUuid target = *document_->activeLayerId;
-                session_.addLayerEffect(target, kind);
-                layerEffectsDialog(target, kind);
+                layerEffectsDialog(target, kind, true);
             });
         }
     }

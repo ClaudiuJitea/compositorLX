@@ -73,10 +73,12 @@ inline PaintedColors paintedColors(const QPalette &palette)
                 QColor(18, 19, 22), QColor(255, 255, 255, 30), Qt::white, QColor(180, 184, 190), Qt::white,
                 QColor(56, 56, 56), QColor(82, 82, 82)};
     const QColor W = palette.color(QPalette::Window), T = palette.color(QPalette::WindowText);
-    const QColor graph = palette.color(QPalette::Base);
+    // Light (mac 89b1fad, 2a01d05): graphs on a faint gray (black at 6% over the panel) with dark marks, Levels' luminance
+    // histogram a 40% gray, and the transparency checkerboard 85% and 92% white.
+    const QColor graph = mix(W, Qt::black, .06);
     return {mix(W, T, .05), mix(W, T, .45), mix(W, T, .7), mix(W, T, .2), mix(W, T, .3),
-            graph, QColor(0, 0, 0, 30), mix(graph, T, .85), QColor(112, 116, 124), QColor(20, 20, 24),
-            QColor(238, 238, 238), QColor(211, 211, 211)};
+            graph, QColor(0, 0, 0, 26), QColor(38, 38, 38), QColor(102, 102, 102), QColor(20, 20, 24),
+            QColor(235, 235, 235), QColor(217, 217, 217)};
 }
 
 // The selection color the desktop asks for (KDE's and GNOME's accent), else the palette's highlight.

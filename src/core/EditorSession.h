@@ -10,6 +10,7 @@
 #include "rendering/Dither.h"
 #include "core/CameraRaw.h"
 #include "core/DocumentHistory.h"
+#include <QHash>
 #include "core/ImageTrim.h"
 #include "rendering/RasterOperations.h"
 #include "rendering/SubjectRemoval.h"
@@ -371,7 +372,13 @@ public:
     // always anti-alias.
     bool brushAntialiased = true;
     bool cancelBrushStroke();
-    void setPenInput(double pressure, bool size, bool opacity) { penPressure_ = std::clamp(pressure, 0.0, 1.0); penSize_ = size; penOpacity_ = opacity; }
+    void setPenInput(double pressure, bool size, bool opacity, bool fromPen = false) { penPressure_ = std::clamp(pressure, 0.0, 1.0); penSize_ = size; penOpacity_ = opacity; penInput_ = fromPen; }
+    // The Brush's tips (mac 70d61be BrushKind): the soft Airbrush with Hardness to firm it up, the Pen's tapered ink and
+    // the Pencil's graphite on the paper's grain. Each works as it is: Hardness, Anti-alias and the pen-pressure
+    // toggles are the Airbrush's. Painting and erasing alike.
+    enum class BrushKind { Airbrush, Pen, Pencil };
+    BrushKind brushKind = BrushKind::Airbrush;
+    static QString brushKindName(BrushKind kind) { return kind == BrushKind::Pen ? QStringLiteral("Pen") : kind == BrushKind::Pencil ? QStringLiteral("Pencil") : QStringLiteral("Airbrush"); }
     void setBrushSmoothing(double smoothing) { brushSmoothing_ = std::clamp(smoothing, 0.0, 100.0); }
     [[nodiscard]] double brushSmoothing() const { return brushSmoothing_; }
     void setViewportZoom(double zoom) { viewportZoom_ = std::max(0.01, zoom); }
@@ -515,6 +522,8 @@ public:
     [[nodiscard]] std::optional<LayerEffects> layerEffects(const QUuid &id) const;
     bool setLayerEffects(const QUuid &id, const LayerEffects &effects, const QString &historyName = QStringLiteral("Layer Effects"));
     bool addLayerEffect(const QUuid &id, LayerEffectKind kind);
+    // `effects` with `kind` turned on, a new one at its defaults if there was none.
+    [[nodiscard]] static LayerEffects withAddedEffect(LayerEffects effects, LayerEffectKind kind);
     bool toggleLayerEffect(const QUuid &id, LayerEffectKind kind);
     bool removeLayerEffect(const QUuid &id, LayerEffectKind kind);
     [[nodiscard]] bool canCopyLayerEffect(LayerEffectKind kind, const QUuid &sourceId, const QUuid &targetId) const;
@@ -689,7 +698,7 @@ private:
     QSet<QUuid> selectedLayerIds_;
     DocumentHistory history_;
     double penPressure_ = 1;
-    bool penSize_ = false, penOpacity_ = false;
+    bool penSize_ = false, penOpacity_ = false, penInput_ = false;
     struct BrushState {
         QUuid layerId;
         QPointF previousPixel;
@@ -738,8 +747,30 @@ private:
         // again on the layer at its displayed size if the stroke reaches past it (mac acfc5eb).
         bool deferredGrowth = false;
         QVector<QPointF> inputs;
+        // The Pen and the Pencil (mac 70d61be, c045cf4, 2684023), in the layer's pixels; `pixelScale` is document points
+        // per pixel, as the Mac's lengths are in points.
+        BrushKind kind = BrushKind::Airbrush;
+        bool fromPen = false;
+        double pixelScale = 1;
+        struct PenPiece { QPointF a, b; double w0 = 1, w1 = 1, arc0 = 0, arc1 = 0; };
+        QVector<QPointF> penSamples;
+        QVector<double> penWidths, penArcs;
+        double penTravel = 0, penEase = 1;
+        std::optional<QPointF> penLast;
+        QVector<PenPiece> penPending;
+        // The Pencil's graphite laid so far, as optical density, in 128-pixel tiles made as it reaches them.
+        QHash<qint64, QVector<float>> pencilDensity;
+        std::optional<QPointF> pencilTouchDown;
+        // Where the paper's grain lies: fixed to the canvas, so it doesn't move when a blank layer grows under the stroke.
+        QPoint toothShift;
+        bool shapedFlushed = false;
     };
     std::optional<BrushState> brush_;
+    // The Pen and Pencil's pieces of a stroke: what settles for good and what's provisional (drawn again each time).
+    QRect advanceShapedBrush(const QPointF &pixel);
+    QRect flushShapedBrush();
+    QRect layPenPieces(const QVector<BrushState::PenPiece> &settled, const QVector<BrushState::PenPiece> &tail, std::optional<double> total);
+    QRect layPencil(const QVector<QLineF> &settled, const QVector<QLineF> &tail);
     struct WarpState {
         QUuid layerId;
         int mode;

@@ -22,6 +22,17 @@ namespace compositor {
 
 namespace {
 
+// The list's rows: Fill first, as the macOS menus list it (bae2e81), then the others in their kind order.
+constexpr LayerEffectKind rowKinds[] = {LayerEffectKind::Fill, LayerEffectKind::Stroke, LayerEffectKind::DropShadow,
+                                        LayerEffectKind::ColorOverlay, LayerEffectKind::InnerShadow,
+                                        LayerEffectKind::OuterGlow, LayerEffectKind::InnerGlow};
+int rowOf(LayerEffectKind kind)
+{
+    for (int row = 0; row < int(std::size(rowKinds)); ++row)
+        if (rowKinds[row] == kind) return row;
+    return 0;
+}
+
 QWidget *createSliderField(QDoubleSpinBox *box, double minVal, double maxVal, double sliderMax,
                            const QString &suffix, const std::function<void()> &onChanged)
 {
@@ -70,26 +81,28 @@ QWidget *createSliderField(QDoubleSpinBox *box, double minVal, double maxVal, do
 
 EffectsDialog::EffectsDialog(QWidget *parent, EditorSession &session, const QUuid &layerId,
                              std::function<void()> onPreview,
-                             std::optional<LayerEffectKind> initialKind)
+                             std::optional<LayerEffectKind> initialKind, bool adding)
     : QDialog(parent)
     , session_(session)
     , layerId_(layerId)
     , onPreview_(std::move(onPreview))
+    , initialKind_(initialKind)
 {
     setWindowTitle(tr("Layer Effects"));
     resize(520, 360);
 
     originalEffects_ = session_.layerEffects(layerId_).value_or(LayerEffects());
     currentEffects_ = originalEffects_;
+    // Added from a menu: shown at once, but kept out of the history until OK, which makes Add and the panel one
+    // step (mac bae2e81 addEffect); Cancel takes it away again.
+    if (adding && initialKind) currentEffects_ = EditorSession::withAddedEffect(currentEffects_, *initialKind);
 
     setupUi();
     loadFromEffects(currentEffects_);
+    if (adding && initialKind) updatePreview();
 
     if (initialKind) {
-        const int row = static_cast<int>(*initialKind);
-        if (row >= 0 && row < effectList_->count()) {
-            effectList_->setCurrentRow(row);
-        }
+        effectList_->setCurrentRow(rowOf(*initialKind));
     }
 }
 
@@ -106,6 +119,7 @@ void EffectsDialog::setupUi()
     effectList_ = new QListWidget(this);
     effectList_->setFixedWidth(160);
     const QStringList effectNames = {
+        tr("Fill"),
         tr("Stroke"),
         tr("Drop Shadow"),
         tr("Color Overlay"),
@@ -122,6 +136,7 @@ void EffectsDialog::setupUi()
 
     // Right pane: Stacked Widget
     pages_ = new QStackedWidget(this);
+    pages_->addWidget(createFillPage());
     pages_->addWidget(createStrokePage());
     pages_->addWidget(createDropShadowPage());
     pages_->addWidget(createColorOverlayPage());
@@ -162,7 +177,7 @@ void EffectsDialog::setupUi()
         if (updating_) return;
         const int row = effectList_->row(item);
         const bool checked = (item->checkState() == Qt::Checked);
-        const auto kind = static_cast<LayerEffectKind>(row);
+        const auto kind = rowKinds[row];
         currentEffects_.setEnabled(kind, checked);
         if (checked && !currentEffects_.contains(kind)) {
             // Initialize default effect if previously unset
@@ -173,6 +188,7 @@ void EffectsDialog::setupUi()
             case LayerEffectKind::InnerShadow: currentEffects_.innerShadow = InnerShadowEffect(); break;
             case LayerEffectKind::OuterGlow: currentEffects_.outerGlow = OuterGlowEffect(); break;
             case LayerEffectKind::InnerGlow: currentEffects_.innerGlow = InnerGlowEffect(); break;
+            case LayerEffectKind::Fill: currentEffects_.fill = FillEffect(); break;
             }
         }
         loadFromEffects(currentEffects_);
@@ -180,6 +196,40 @@ void EffectsDialog::setupUi()
     });
 
     effectList_->setCurrentRow(0);
+}
+
+QWidget *EffectsDialog::createFillPage()
+{
+    auto *page = new QWidget;
+    auto *layout = new QFormLayout(page);
+    layout->setContentsMargins(8, 8, 8, 8);
+    layout->setSpacing(8);
+
+    fillEnabled_ = new QCheckBox(tr("Enable Fill"), page);
+    connect(fillEnabled_, &QCheckBox::toggled, this, [this](bool checked) {
+        if (updating_) return;
+        currentEffects_.setEnabled(LayerEffectKind::Fill, checked);
+        if (checked && !currentEffects_.fill) currentEffects_.fill = FillEffect();
+        loadFromEffects(currentEffects_);
+        updatePreview();
+    });
+    layout->addRow(fillEnabled_);
+
+    fillOpacity_ = new QDoubleSpinBox(page);
+    fillOpacity_->setObjectName(QStringLiteral("fillOpacitySpinBox"));
+    fillOpacity_->setDecimals(0);
+    auto *opacityField = createSliderField(fillOpacity_, 0.0, 100.0, 100.0, tr(" %"), [this]() {
+        if (updating_) return;
+        if (!currentEffects_.fill) currentEffects_.fill = FillEffect();
+        currentEffects_.fill->opacity = fillOpacity_->value() / 100.0;
+        updatePreview();
+    });
+    layout->addRow(new ScrubLabel(tr("Opacity"), fillOpacity_, 1.0, 1.0, page), opacityField);
+    auto *note = new QLabel(tr("How much of the layer's own pixels show. Its stroke, shadow, glow and overlay stay as they are."), page);
+    note->setWordWrap(true);
+    note->setEnabled(false);
+    layout->addRow(note);
+    return page;
 }
 
 QWidget *EffectsDialog::createStrokePage()
@@ -526,11 +576,17 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
 {
     updating_ = true;
 
+    // Fill
+    const bool fillActive = effects.isEnabled(LayerEffectKind::Fill);
+    fillEnabled_->setChecked(fillActive);
+    effectList_->item(rowOf(LayerEffectKind::Fill))->setCheckState(fillActive ? Qt::Checked : Qt::Unchecked);
+    fillOpacity_->setValue(effects.fill.value_or(FillEffect()).opacity * 100.0);
+
     // Stroke
     const auto stroke = effects.stroke.value_or(StrokeEffect());
     const bool strokeActive = effects.isEnabled(LayerEffectKind::Stroke);
     strokeEnabled_->setChecked(strokeActive);
-    effectList_->item(0)->setCheckState(strokeActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::Stroke))->setCheckState(strokeActive ? Qt::Checked : Qt::Unchecked);
     strokePosition_->setCurrentIndex(stroke.inside ? 1 : 0);
     strokeSize_->setValue(stroke.size);
     strokeOpacity_->setValue(stroke.opacity * 100.0);
@@ -540,7 +596,7 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
     const auto shadow = effects.shadow.value_or(ShadowEffect());
     const bool shadowActive = effects.isEnabled(LayerEffectKind::DropShadow);
     shadowEnabled_->setChecked(shadowActive);
-    effectList_->item(1)->setCheckState(shadowActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::DropShadow))->setCheckState(shadowActive ? Qt::Checked : Qt::Unchecked);
     shadowOpacity_->setValue(shadow.opacity * 100.0);
     shadowAngle_->setValue(shadow.angle);
     shadowDistance_->setValue(shadow.distance);
@@ -551,7 +607,7 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
     const auto overlay = effects.colorOverlay.value_or(ColorOverlayEffect());
     const bool overlayActive = effects.isEnabled(LayerEffectKind::ColorOverlay);
     colorOverlayEnabled_->setChecked(overlayActive);
-    effectList_->item(2)->setCheckState(overlayActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::ColorOverlay))->setCheckState(overlayActive ? Qt::Checked : Qt::Unchecked);
     colorOverlayOpacity_->setValue(overlay.opacity * 100.0);
     updateSwatch(colorOverlayColorButton_, QColor::fromRgbF(overlay.red, overlay.green, overlay.blue));
 
@@ -559,7 +615,7 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
     const auto innerShadow = effects.innerShadow.value_or(InnerShadowEffect());
     const bool innerShadowActive = effects.isEnabled(LayerEffectKind::InnerShadow);
     innerShadowEnabled_->setChecked(innerShadowActive);
-    effectList_->item(3)->setCheckState(innerShadowActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::InnerShadow))->setCheckState(innerShadowActive ? Qt::Checked : Qt::Unchecked);
     innerShadowOpacity_->setValue(innerShadow.opacity * 100.0);
     innerShadowAngle_->setValue(innerShadow.angle);
     innerShadowDistance_->setValue(innerShadow.distance);
@@ -570,7 +626,7 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
     const auto outerGlow = effects.outerGlow.value_or(OuterGlowEffect());
     const bool outerGlowActive = effects.isEnabled(LayerEffectKind::OuterGlow);
     outerGlowEnabled_->setChecked(outerGlowActive);
-    effectList_->item(4)->setCheckState(outerGlowActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::OuterGlow))->setCheckState(outerGlowActive ? Qt::Checked : Qt::Unchecked);
     outerGlowSize_->setValue(outerGlow.size);
     outerGlowOpacity_->setValue(outerGlow.opacity * 100.0);
     updateSwatch(outerGlowColorButton_, QColor::fromRgbF(outerGlow.red, outerGlow.green, outerGlow.blue));
@@ -579,7 +635,7 @@ void EffectsDialog::loadFromEffects(const LayerEffects &effects)
     const auto innerGlow = effects.innerGlow.value_or(InnerGlowEffect());
     const bool innerGlowActive = effects.isEnabled(LayerEffectKind::InnerGlow);
     innerGlowEnabled_->setChecked(innerGlowActive);
-    effectList_->item(5)->setCheckState(innerGlowActive ? Qt::Checked : Qt::Unchecked);
+    effectList_->item(rowOf(LayerEffectKind::InnerGlow))->setCheckState(innerGlowActive ? Qt::Checked : Qt::Unchecked);
     innerGlowSize_->setValue(innerGlow.size);
     innerGlowOpacity_->setValue(innerGlow.opacity * 100.0);
     updateSwatch(innerGlowColorButton_, QColor::fromRgbF(innerGlow.red, innerGlow.green, innerGlow.blue));
@@ -610,7 +666,11 @@ void EffectsDialog::accept()
             }
         }
     }
-    session_.setLayerEffects(layerId_, currentEffects_, tr("Layer Effects"));
+    // One step, named as macOS names its panel's (bae2e81): Add or Edit the effect it opened on.
+    QString name = tr("Layer Effects");
+    if (initialKind_)
+        name = (originalEffects_.contains(*initialKind_) ? QStringLiteral("Edit ") : QStringLiteral("Add ")) + layerEffectKindToString(*initialKind_);
+    session_.setLayerEffects(layerId_, currentEffects_, name);
     if (onPreview_) {
         onPreview_();
     }

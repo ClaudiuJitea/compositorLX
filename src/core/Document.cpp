@@ -400,6 +400,7 @@ QString layerEffectKindToString(LayerEffectKind kind)
     case LayerEffectKind::InnerShadow: return QStringLiteral("Inner Shadow");
     case LayerEffectKind::OuterGlow: return QStringLiteral("Outer Glow");
     case LayerEffectKind::InnerGlow: return QStringLiteral("Inner Glow");
+    case LayerEffectKind::Fill: return QStringLiteral("Fill");
     }
     return QStringLiteral("Stroke");
 }
@@ -412,6 +413,7 @@ std::optional<LayerEffectKind> layerEffectKindFromString(const QString &value)
     if (value == QStringLiteral("Inner Shadow") || value == QStringLiteral("innerShadow")) return LayerEffectKind::InnerShadow;
     if (value == QStringLiteral("Outer Glow") || value == QStringLiteral("outerGlow")) return LayerEffectKind::OuterGlow;
     if (value == QStringLiteral("Inner Glow") || value == QStringLiteral("innerGlow")) return LayerEffectKind::InnerGlow;
+    if (value == QStringLiteral("Fill") || value == QStringLiteral("fill")) return LayerEffectKind::Fill;
     return std::nullopt;
 }
 

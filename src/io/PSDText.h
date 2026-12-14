@@ -31,6 +31,18 @@ struct PSDTextRendered {
     LayerTransform transform;
 };
 
+// A Photoshop layer's effects (its `lfx2` descriptor, or `lmfx` when it has several of one kind), as the layer
+// effects the editor has, with a line for each part that couldn't come across (macOS PSDEffects.swift, 1.9.3).
+namespace PSDEffects {
+struct Result {
+    LayerEffects effects;
+    QStringList notes;
+};
+// `fill` is the layer's Fill opacity (0–255) and `globalAngle` the document's light angle, which effects set to use
+// it follow instead of their own. Nothing when the layer has no effects the editor can show and nothing to note.
+std::optional<Result> parse(const QMap<QString, QByteArray> &extra, quint8 fill, double globalAngle);
+} // namespace PSDEffects
+
 namespace PSDText {
 QString rasterizedNote();
 QString firstStyleNote();

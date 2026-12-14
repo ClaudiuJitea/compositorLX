@@ -173,7 +173,9 @@ enum class LayerEffectKind {
     ColorOverlay,
     InnerShadow,
     OuterGlow,
-    InnerGlow
+    InnerGlow,
+    // How much of the layer's own pixels show, its other effects left as they are (mac bae2e81). Listed first in menus.
+    Fill
 };
 
 QString layerEffectKindToString(LayerEffectKind kind);
@@ -308,6 +310,18 @@ struct InnerGlowEffect {
     bool operator==(const InnerGlowEffect &) const = default;
 };
 
+// How much of the layer's own pixels show, leaving its other effects as they are: at 0% only a stroke, a shadow, a glow
+// or an overlay is left, as Photoshop's Fill opacity does (mac FillEffect, bae2e81). Added to fade the pixels, so it
+// starts with them gone.
+struct FillEffect {
+    std::optional<bool> enabled;
+    double opacity = 0.0;
+
+    [[nodiscard]] bool isEnabled() const { return enabled.value_or(true); }
+    [[nodiscard]] bool isValid() const { return std::isfinite(opacity) && opacity >= 0.0 && opacity <= 1.0; }
+    bool operator==(const FillEffect &) const = default;
+};
+
 struct LayerEffects {
     std::optional<StrokeEffect> stroke;
     std::optional<ShadowEffect> shadow;
@@ -315,17 +329,21 @@ struct LayerEffects {
     std::optional<InnerShadowEffect> innerShadow;
     std::optional<OuterGlowEffect> outerGlow;
     std::optional<InnerGlowEffect> innerGlow;
+    std::optional<FillEffect> fill;
 
     [[nodiscard]] bool isEmpty() const {
-        return !stroke && !shadow && !colorOverlay && !innerShadow && !outerGlow && !innerGlow;
+        return !stroke && !shadow && !colorOverlay && !innerShadow && !outerGlow && !innerGlow && !fill;
     }
+    // How much of the layer's own pixels show: 1 unless a visible Fill fades them.
+    [[nodiscard]] double fillOpacity() const { return fill && fill->isEnabled() ? fill->opacity : 1.0; }
     [[nodiscard]] bool isValid() const {
         return (!stroke || stroke->isValid())
             && (!shadow || shadow->isValid())
             && (!colorOverlay || colorOverlay->isValid())
             && (!innerShadow || innerShadow->isValid())
             && (!outerGlow || outerGlow->isValid())
-            && (!innerGlow || innerGlow->isValid());
+            && (!innerGlow || innerGlow->isValid())
+            && (!fill || fill->isValid());
     }
     [[nodiscard]] bool contains(LayerEffectKind kind) const {
         switch (kind) {
@@ -335,6 +353,7 @@ struct LayerEffects {
         case LayerEffectKind::InnerShadow: return innerShadow.has_value();
         case LayerEffectKind::OuterGlow: return outerGlow.has_value();
         case LayerEffectKind::InnerGlow: return innerGlow.has_value();
+        case LayerEffectKind::Fill: return fill.has_value();
         }
         return false;
     }
@@ -346,6 +365,7 @@ struct LayerEffects {
         case LayerEffectKind::InnerShadow: return innerShadow && innerShadow->isEnabled();
         case LayerEffectKind::OuterGlow: return outerGlow && outerGlow->isEnabled();
         case LayerEffectKind::InnerGlow: return innerGlow && innerGlow->isEnabled();
+        case LayerEffectKind::Fill: return fill && fill->isEnabled();
         }
         return false;
     }
@@ -357,6 +377,7 @@ struct LayerEffects {
         case LayerEffectKind::InnerShadow: if (innerShadow) innerShadow->enabled = enabled; break;
         case LayerEffectKind::OuterGlow: if (outerGlow) outerGlow->enabled = enabled; break;
         case LayerEffectKind::InnerGlow: if (innerGlow) innerGlow->enabled = enabled; break;
+        case LayerEffectKind::Fill: if (fill) fill->enabled = enabled; break;
         }
     }
     void remove(LayerEffectKind kind) {
@@ -367,10 +388,24 @@ struct LayerEffects {
         case LayerEffectKind::InnerShadow: innerShadow.reset(); break;
         case LayerEffectKind::OuterGlow: outerGlow.reset(); break;
         case LayerEffectKind::InnerGlow: innerGlow.reset(); break;
+        case LayerEffectKind::Fill: fill.reset(); break;
+        }
+    }
+    // `other`'s effect of `kind` in place of this one's, or none when it has none (mac LayerEffects.take).
+    void take(LayerEffectKind kind, const LayerEffects &other) {
+        switch (kind) {
+        case LayerEffectKind::Stroke: stroke = other.stroke; break;
+        case LayerEffectKind::DropShadow: shadow = other.shadow; break;
+        case LayerEffectKind::ColorOverlay: colorOverlay = other.colorOverlay; break;
+        case LayerEffectKind::InnerShadow: innerShadow = other.innerShadow; break;
+        case LayerEffectKind::OuterGlow: outerGlow = other.outerGlow; break;
+        case LayerEffectKind::InnerGlow: innerGlow = other.innerGlow; break;
+        case LayerEffectKind::Fill: fill = other.fill; break;
         }
     }
     [[nodiscard]] QVector<LayerEffectKind> kinds() const {
         QVector<LayerEffectKind> list;
+        if (fill) list.append(LayerEffectKind::Fill);
         if (stroke) list.append(LayerEffectKind::Stroke);
         if (shadow) list.append(LayerEffectKind::DropShadow);
         if (colorOverlay) list.append(LayerEffectKind::ColorOverlay);
@@ -387,6 +422,7 @@ struct LayerEffects {
         if (innerShadow && innerShadow->isEnabled()) v.innerShadow = innerShadow;
         if (outerGlow && outerGlow->isEnabled()) v.outerGlow = outerGlow;
         if (innerGlow && innerGlow->isEnabled()) v.innerGlow = innerGlow;
+        if (fill && fill->isEnabled()) v.fill = fill;
         return v;
     }
     [[nodiscard]] std::optional<QColor> color(LayerEffectKind kind) const {
@@ -409,6 +445,7 @@ struct LayerEffects {
         case LayerEffectKind::InnerGlow:
             if (innerGlow) return QColor::fromRgbF(innerGlow->red, innerGlow->green, innerGlow->blue);
             break;
+        case LayerEffectKind::Fill: break;
         }
         return std::nullopt;
     }
@@ -433,6 +470,7 @@ struct LayerEffects {
         case LayerEffectKind::InnerGlow:
             if (innerGlow) { innerGlow->red = r; innerGlow->green = g; innerGlow->blue = b; }
             break;
+        case LayerEffectKind::Fill: break;
         }
     }
     bool operator==(const LayerEffects &) const = default;

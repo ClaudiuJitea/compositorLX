@@ -234,3 +234,13 @@ add_executable(tool_smoke_tests
 target_include_directories(tool_smoke_tests PRIVATE ../src ../vendor/compositor-rendering)
 target_link_libraries(tool_smoke_tests PRIVATE compositor_ui Qt6::Test)
 add_test(NAME tool_smoke_tests COMMAND tool_smoke_tests -platform offscreen)
+
+add_executable(upstream193_tests TestUpstream193.cpp)
+target_link_libraries(upstream193_tests PRIVATE compositor_ui Qt6::Test PkgConfig::LIBWEBP ZLIB::ZLIB)
+target_compile_definitions(upstream193_tests PRIVATE FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+add_test(NAME upstream193_tests COMMAND upstream193_tests -platform offscreen -nocrashhandler)
+
+# MCP control (mac 1.9.3 CompositorMCP, EditorAutomation, MCPConnect).
+add_executable(mcp_tests TestMcp.cpp)
+target_link_libraries(mcp_tests PRIVATE compositor_ui Qt6::Test)
+add_test(NAME mcp_tests COMMAND mcp_tests -platform offscreen -nocrashhandler)

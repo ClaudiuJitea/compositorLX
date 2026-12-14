@@ -1,4 +1,6 @@
 #include "ui/MainWindow.h"
+#include "ui/McpCompanion.h"
+#include <cstring>
 #include "ui/EditorStyle.h"
 #include "ui/SliderJumpStyle.h"
 #include "rendering/SubjectRemoval.h"
@@ -24,6 +26,14 @@
 int main(int argc, char *argv[])
 {
     Q_INIT_RESOURCE(resources);
+    // `compositor-lx --mcp`: the MCP server an AI app starts, over stdin and stdout; no window (mac CompositorMCP).
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--mcp") == 0) {
+            QCoreApplication companion(argc, argv);
+            QCoreApplication::setApplicationName(QStringLiteral("CompositorLX"));
+            QCoreApplication::setOrganizationName(QStringLiteral("Compositor"));
+            return compositor::mcp::runCompanion(QCoreApplication::arguments().mid(1));
+        }
     QApplication application(argc, argv);
     QObject::connect(&application,&QCoreApplication::aboutToQuit,[]{QThreadPool::globalInstance()->waitForDone();});
     QApplication::setApplicationName(QStringLiteral("CompositorLX"));
@@ -63,6 +73,7 @@ int main(int argc, char *argv[])
     compositor::MainWindow window;
     window.restoreWindowState();
     window.show();
+    window.startMcpServer();
     // Compile the GPU pipelines on a worker once the window is up, so the first filter does not pay for it.
     QTimer::singleShot(0, [] { compositor::GpuRenderer::warmUp(); });
     if (!parser.positionalArguments().isEmpty()) window.receiveFiles(parser.positionalArguments());

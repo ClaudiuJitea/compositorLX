@@ -5,6 +5,8 @@
 
 #include <QFontMetricsF>
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -240,6 +242,7 @@ struct DescriptorValue {
     double number = 0.0;
     QByteArray data;
     std::shared_ptr<Descriptor> dict;
+    std::vector<DescriptorValue> list;
 };
 struct Descriptor {
     std::map<QString, DescriptorValue> items;
@@ -325,8 +328,9 @@ public:
             out.kind = DescriptorValue::Number; out.number = double(qint64(bits)); return out;
         }
         if (type == QLatin1String("bool")) {
-            if (!u8()) return std::nullopt;
-            out.kind = DescriptorValue::Number; out.number = 0; return out;
+            // Its value, not 0 (mac 1.9.3): an effect's `enab` and `present`, and the effects' master switch, are bools.
+            const auto flag = u8(); if (!flag) return std::nullopt;
+            out.kind = DescriptorValue::Number; out.number = *flag; return out;
         }
         if (type == QLatin1String("TEXT")) {
             const auto t = unicode(); if (!t) return std::nullopt;
@@ -352,7 +356,9 @@ public:
             if (!count || *count > 10000) return std::nullopt;
             for (quint32 i = 0; i < *count; ++i) {
                 const auto itemType = fourCC(); if (!itemType) return std::nullopt;
-                if (!value(*itemType)) return std::nullopt;
+                auto item = value(*itemType);
+                if (!item) return std::nullopt;
+                out.list.push_back(std::move(*item));
             }
             out.kind = DescriptorValue::List; return out;
         }
@@ -611,6 +617,161 @@ LayerTransform layerTransform(const QSizeF &image, const QPointF &imageAnchor, c
 }
 
 } // namespace
+
+namespace PSDEffects {
+
+namespace {
+std::optional<double> number(const Descriptor &d, const QString &key)
+{
+    const auto it = d.items.find(key);
+    if (it != d.items.end() && it->second.kind == DescriptorValue::Number && std::isfinite(it->second.number)) return it->second.number;
+    return std::nullopt;
+}
+std::optional<bool> flag(const Descriptor &d, const QString &key)
+{
+    const auto n = number(d, key);
+    return n ? std::optional<bool>(*n != 0) : std::nullopt;
+}
+double unit(double v) { return std::clamp(v, 0.0, 1.0); }
+} // namespace
+
+std::optional<Result> parse(const QMap<QString, QByteArray> &extra, quint8 fill, double globalAngle)
+{
+    const QByteArray data = extra.contains(QStringLiteral("lfx2")) ? extra.value(QStringLiteral("lfx2")) : extra.value(QStringLiteral("lmfx"));
+    if (data.isEmpty()) return std::nullopt;
+    Reader reader(data);
+    const auto version = reader.u32();
+    if (!version || *version != 0) return std::nullopt;
+    const auto root = reader.descriptor(true);
+    if (!root) return std::nullopt;
+    // Effects turned off all at once stay listed, hidden, as one turned off by itself does.
+    const bool allShown = flag(*root, QStringLiteral("masterFXSwitch")).value_or(true);
+    Result result;
+    LayerEffects &effects = result.effects;
+    QStringList &notes = result.notes;
+
+    struct Found { std::shared_ptr<Descriptor> items; bool shown; };
+    // The effect of one kind: the single record, or the first present one of a list when there are several, with a
+    // note that the rest were left out.
+    const auto record = [&](const QString &key, const QString &multi, const QString &name) -> std::optional<Found> {
+        std::vector<std::shared_ptr<Descriptor>> found;
+        if (!multi.isEmpty()) {
+            const auto it = root->items.find(multi);
+            if (it != root->items.end() && it->second.kind == DescriptorValue::List)
+                for (const DescriptorValue &item : it->second.list)
+                    if (item.kind == DescriptorValue::Dict && item.dict && flag(*item.dict, QStringLiteral("present")).value_or(true))
+                        found.push_back(item.dict);
+        }
+        if (found.empty()) {
+            const auto it = root->items.find(key);
+            if (it != root->items.end() && it->second.kind == DescriptorValue::Dict && it->second.dict
+                && flag(*it->second.dict, QStringLiteral("present")).value_or(true))
+                found.push_back(it->second.dict);
+        }
+        if (found.empty()) return std::nullopt;
+        if (found.size() > 1) notes.append(QStringLiteral("Only the first %1 of %2 was kept.").arg(name).arg(found.size()));
+        return Found{found.front(), allShown && flag(*found.front(), QStringLiteral("enab")).value_or(true)};
+    };
+    struct RGB { double red, green, blue; };
+    const auto color = [](const Descriptor &items) -> std::optional<RGB> {
+        const auto it = items.items.find(QStringLiteral("Clr "));
+        if (it == items.items.end() || it->second.kind != DescriptorValue::Dict || !it->second.dict) return std::nullopt;
+        const Descriptor &c = *it->second.dict;
+        const auto r = number(c, QStringLiteral("Rd  ")), g = number(c, QStringLiteral("Grn ")), b = number(c, QStringLiteral("Bl  "));
+        if (r && g && b) return RGB{unit(*r / 255), unit(*g / 255), unit(*b / 255)};
+        const auto rf = number(c, QStringLiteral("redFloat")), gf = number(c, QStringLiteral("greenFloat")), bf = number(c, QStringLiteral("blueFloat"));
+        if (rf && gf && bf) return RGB{unit(*rf), unit(*gf), unit(*bf)};
+        return std::nullopt;
+    };
+    const auto opacity = [](const Descriptor &items) { return unit(number(items, QStringLiteral("Opct")).value_or(100) / 100); };
+    const auto angle = [&](const Descriptor &items) {
+        const double a = flag(items, QStringLiteral("uglg")) == std::optional<bool>(true)
+            ? globalAngle : number(items, QStringLiteral("lagl")).value_or(globalAngle);
+        return std::clamp(a, -360.0, 360.0);
+    };
+    const auto pixels = [](const Descriptor &items, const QString &key, double limit) {
+        return std::clamp(number(items, key).value_or(0), 0.0, limit);
+    };
+    const auto enumeration = [](const Descriptor &items, const QString &key) { return items.enumeration(key); };
+
+    if (const auto f = record(QStringLiteral("FrFX"), QStringLiteral("frameFXMulti"), QStringLiteral("stroke"))) {
+        const auto paint = enumeration(*f->items, QStringLiteral("PntT"));
+        if (paint && *paint != QStringLiteral("SClr")) {
+            notes.append(QStringLiteral("A gradient or pattern stroke isn’t supported and was left out."));
+        } else if (const auto c = color(*f->items)) {
+            double size = pixels(*f->items, QStringLiteral("Sz  "), 500);
+            const auto position = enumeration(*f->items, QStringLiteral("Styl"));
+            if (position == QStringLiteral("CtrF")) {
+                // Half of it lies outside the edge; the half inside is covered by the layer anyway unless its fill is down.
+                size = std::ceil(size / 2);
+                notes.append(QStringLiteral("A center stroke became an outside stroke half as wide."));
+            }
+            StrokeEffect e; e.enabled = f->shown; e.size = size; e.red = c->red; e.green = c->green; e.blue = c->blue;
+            e.opacity = opacity(*f->items); e.inside = position == QStringLiteral("InsF");
+            effects.stroke = e;
+        }
+    }
+    if (const auto f = record(QStringLiteral("DrSh"), QStringLiteral("dropShadowMulti"), QStringLiteral("drop shadow"))) {
+        if (const auto c = color(*f->items)) {
+            ShadowEffect e; e.enabled = f->shown; e.angle = angle(*f->items); e.distance = pixels(*f->items, QStringLiteral("Dstn"), 5000);
+            e.blur = pixels(*f->items, QStringLiteral("blur"), 500); e.red = c->red; e.green = c->green; e.blue = c->blue;
+            e.opacity = opacity(*f->items);
+            effects.shadow = e;
+        }
+    }
+    if (const auto f = record(QStringLiteral("IrSh"), QStringLiteral("innerShadowMulti"), QStringLiteral("inner shadow"))) {
+        if (const auto c = color(*f->items)) {
+            InnerShadowEffect e; e.enabled = f->shown; e.angle = angle(*f->items); e.distance = pixels(*f->items, QStringLiteral("Dstn"), 5000);
+            e.blur = pixels(*f->items, QStringLiteral("blur"), 500); e.red = c->red; e.green = c->green; e.blue = c->blue;
+            e.opacity = opacity(*f->items);
+            effects.innerShadow = e;
+        }
+    }
+    if (const auto f = record(QStringLiteral("OrGl"), {}, QStringLiteral("outer glow"))) {
+        if (const auto c = color(*f->items)) {
+            OuterGlowEffect e; e.enabled = f->shown; e.size = pixels(*f->items, QStringLiteral("blur"), 500);
+            e.red = c->red; e.green = c->green; e.blue = c->blue; e.opacity = opacity(*f->items);
+            effects.outerGlow = e;
+        } else {
+            notes.append(QStringLiteral("A gradient outer glow isn’t supported and was left out."));
+        }
+    }
+    if (const auto f = record(QStringLiteral("IrGl"), {}, QStringLiteral("inner glow"))) {
+        if (const auto c = color(*f->items)) {
+            InnerGlowEffect e; e.enabled = f->shown; e.size = pixels(*f->items, QStringLiteral("blur"), 500);
+            e.red = c->red; e.green = c->green; e.blue = c->blue; e.opacity = opacity(*f->items);
+            effects.innerGlow = e;
+            if (enumeration(*f->items, QStringLiteral("glwS")) == QStringLiteral("SrcC"))
+                notes.append(QStringLiteral("An inner glow from the center now glows from the edge."));
+        } else {
+            notes.append(QStringLiteral("A gradient inner glow isn’t supported and was left out."));
+        }
+    }
+    if (const auto f = record(QStringLiteral("SoFi"), QStringLiteral("solidFillMulti"), QStringLiteral("color overlay"))) {
+        if (const auto c = color(*f->items)) {
+            ColorOverlayEffect e; e.enabled = f->shown; e.red = c->red; e.green = c->green; e.blue = c->blue; e.opacity = opacity(*f->items);
+            effects.colorOverlay = e;
+        }
+    }
+    QStringList unsupported;
+    const std::array<std::array<QString, 3>, 4> others{{{QStringLiteral("ebbl"), QString(), QStringLiteral("Bevel & Emboss")},
+                                                       {QStringLiteral("ChFX"), QString(), QStringLiteral("Satin")},
+                                                       {QStringLiteral("GrFl"), QStringLiteral("gradientFillMulti"), QStringLiteral("Gradient Overlay")},
+                                                       {QStringLiteral("patternFill"), QString(), QStringLiteral("Pattern Overlay")}}};
+    for (const auto &other : others)
+        if (record(other[0], other[1], other[2])) unsupported.append(other[2]);
+    if (!unsupported.isEmpty()) {
+        const bool one = unsupported.size() == 1;
+        notes.append(unsupported.join(QStringLiteral(", ")) + (one ? QStringLiteral(" isn’t") : QStringLiteral(" aren’t"))
+                     + QStringLiteral(" supported and ") + (one ? QStringLiteral("was") : QStringLiteral("were")) + QStringLiteral(" left out."));
+    }
+    // Fill fades the pixels and keeps the effects; with no effects it is no different from the layer's opacity.
+    if (fill < 255 && !effects.isEmpty()) { FillEffect e; e.opacity = fill / 255.0; effects.fill = e; }
+    if (effects.isEmpty() && notes.isEmpty()) return std::nullopt;
+    return result;
+}
+
+} // namespace PSDEffects
 
 namespace PSDText {
 

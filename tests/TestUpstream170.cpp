@@ -225,12 +225,12 @@ private slots:
         QVERIFY(session.insertImage(solid(10, 10, Qt::red), "Plain"));
         const QString url = dir.filePath("Plain.comp");
         ProjectWriter::save(*session.document(), url);
-        // 1.7.2's range: 1–23 (mac b469ec1).
-        for (int version = 1; version <= 23; ++version) {
+        // 1.9.3's range: 1–24 (mac bae2e81).
+        for (int version = 1; version <= 24; ++version) {
             rewriteVersion(url, version);
             try { ProjectReader::load(url); } catch (const ProjectError &e) { QFAIL(qPrintable(QStringLiteral("version %1: %2").arg(version).arg(e.message()))); }
         }
-        rewriteVersion(url, 24);
+        rewriteVersion(url, 25);
         QVERIFY_THROWS_EXCEPTION(ProjectError, ProjectReader::load(url));
     }
 

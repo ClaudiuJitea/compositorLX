@@ -22,13 +22,14 @@ class EffectsDialog final : public QDialog {
 public:
     explicit EffectsDialog(QWidget *parent, EditorSession &session, const QUuid &layerId,
                            std::function<void()> onPreview = nullptr,
-                           std::optional<LayerEffectKind> initialKind = std::nullopt);
+                           std::optional<LayerEffectKind> initialKind = std::nullopt, bool adding = false);
 
     void accept() override;
     void reject() override;
 
 private:
     void setupUi();
+    QWidget *createFillPage();
     QWidget *createStrokePage();
     QWidget *createDropShadowPage();
     QWidget *createColorOverlayPage();
@@ -55,6 +56,10 @@ private:
     QCheckBox *previewCheckbox_ = nullptr;
 
     // Stroke
+    QCheckBox *fillEnabled_ = nullptr;
+    QDoubleSpinBox *fillOpacity_ = nullptr;
+    std::optional<LayerEffectKind> initialKind_;
+
     QCheckBox *strokeEnabled_ = nullptr;
     QComboBox *strokePosition_ = nullptr;
     QPushButton *strokeColorButton_ = nullptr;

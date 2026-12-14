@@ -398,6 +398,15 @@ std::optional<LayerEffects> parseEffects(const QJsonObject &obj)
         if (!glow.isValid()) invalid(QStringLiteral("invalid inner glow effect"));
         effects.innerGlow = glow;
     }
+    // Fill (mac bae2e81 FillEffect): its opacity, from 0 when added; the manifest gate (24) is checked with the layer.
+    if (obj.contains(QStringLiteral("fill")) && obj.value(QStringLiteral("fill")).isObject()) {
+        const QJsonObject f = obj.value(QStringLiteral("fill")).toObject();
+        FillEffect fill;
+        if (f.contains(QStringLiteral("enabled"))) fill.enabled = boolean(f, QStringLiteral("enabled"), true);
+        fill.opacity = number(f, QStringLiteral("opacity"), 0.0);
+        if (!fill.isValid()) invalid(QStringLiteral("invalid fill effect"));
+        effects.fill = fill;
+    }
     if (effects.isEmpty()) return std::nullopt;
     return effects;
 }
@@ -530,6 +539,12 @@ void migrateLegacyLxText(Layer &layer)
 }
 
 } // namespace
+
+QString ProjectReader::adjustmentProblem(const QJsonObject &adjustment, int formatVersion)
+{
+    try { validateAdjustmentSettings(adjustment, formatVersion); } catch (const ProjectError &error) { return error.message(); }
+    return {};
+}
 
 ProjectError::ProjectError(const QString &message)
     : std::runtime_error(message.toStdString()), message_(message)
@@ -728,7 +743,11 @@ Document ProjectReader::load(const QString &projectDirectory)
                 invalid(QStringLiteral("shape strokes require format version 22 or later"));
         }
 
-        // A movie layer (mac b469ec1 ProjectStore.load): only in a version 23 manifest, on a layer whose image is the frame
+        // Fill as a layer effect arrived in version 24 (mac bae2e81 ProjectStore.load).
+        if (layer.effects && layer.effects->fill && (document.formatVersion < 24 || document.formatVersion == 27))
+            invalid(QStringLiteral("the Fill effect requires format version 24 or later"));
+        // A movie layer (mac b469ec1 ProjectStore.load, from 23 on since bae2e81; LX reads 27, the GIF branch's, as 17,
+        // so neither a movie nor a Fill comes with it): on a layer whose image is the frame
         // shown, not a folder or a GIF, with a length above 0 and the frame's time within it.
         if (object.contains(QStringLiteral("movie")) && !object.value(QStringLiteral("movie")).isNull()) {
             const QJsonValue value = object.value(QStringLiteral("movie"));
@@ -739,7 +758,7 @@ Document ProjectReader::load(const QString &projectDirectory)
             if (!bookmark.isString() || !duration.isDouble() || !seconds.isDouble()) invalid(QStringLiteral("Invalid movie layer"));
             const auto decoded = QByteArray::fromBase64Encoding(bookmark.toString().toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
             MovieLink movie{decoded.decoded, duration.toDouble(), seconds.toDouble()};
-            if (!decoded || document.formatVersion != 23 || layer.imageFile.isEmpty() || layer.group || object.contains(QStringLiteral("gif"))
+            if (!decoded || document.formatVersion < 23 || document.formatVersion == 27 || layer.imageFile.isEmpty() || layer.group || object.contains(QStringLiteral("gif"))
                 || !std::isfinite(movie.duration) || movie.duration <= 0 || !(movie.seconds >= 0 && movie.seconds <= movie.duration))
                 invalid(QStringLiteral("Invalid movie layer or format version"));
             layer.movie = movie;

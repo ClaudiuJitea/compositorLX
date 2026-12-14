@@ -543,6 +543,7 @@ void CanvasWidget::refreshCursor()
     if (spaceHeld_ && selectionDragging_ && tool_ == Tool::Marquee) return;
     if (spaceHeld_) setCursor(panning_ ? Qt::ClosedHandCursor : Qt::OpenHandCursor);
     else if (hueTargeting_) setCursor(Qt::SizeHorCursor);
+    else if (filterPoint_ && document_) setCursor(Qt::CrossCursor);
     else if (tool_ == Tool::Hand) setCursor(panning_ ? Qt::ClosedHandCursor : Qt::OpenHandCursor); // closed for the whole pan, as on macOS
     else if (tool_ == Tool::Zoom) setCursor(zoomCursor(zoomOutMode_));
     else if (tool_ == Tool::Text) setCursor(Qt::IBeamCursor);
@@ -918,7 +919,8 @@ void CanvasWidget::paintCanvas(QPainter &painter)
     // is judged against the same tones as the rest of the window.
     const QColor window = palette().color(QPalette::Window), text = palette().color(QPalette::WindowText);
     const bool darkScheme = window.lightnessF() < .5;
-    painter.fillRect(rect(), canvasOnly_ ? QColor(Qt::black) : theme::mix(window, darkScheme ? QColor(Qt::black) : text, darkScheme ? .05 : .12));
+    // Light's surround is 86% white (mac a16222a), lighter than it was, so the canvas reads as the brightest thing.
+    painter.fillRect(rect(), canvasOnly_ ? QColor(Qt::black) : darkScheme ? theme::mix(window, Qt::black, .05) : QColor(219, 219, 219));
     if (!document_) {
         painter.setPen(theme::mix(text, window, .3));
         painter.drawText(rect(), Qt::AlignCenter, tr("Open a Compositor .comp project"));
@@ -1281,7 +1283,7 @@ void CanvasWidget::paintCanvas(QPainter &painter)
         const QPointF point = target.topLeft() + *cloneIndicatorPosition() * zoom_;
         painter.setPen(QPen(QColor(245, 245, 245), 1)); painter.drawLine(point + QPointF(-7, 0), point + QPointF(7, 0)); painter.drawLine(point + QPointF(0, -7), point + QPointF(0, 7));
     }
-    if (cursorDocument_ && (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Clone || tool_ == Tool::Blur)) {
+    if (cursorDocument_ && !filterPoint_ && (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Clone || tool_ == Tool::Blur)) {
         const QPointF center = target.topLeft() + *cursorDocument_ * zoom_;
         const qreal diameter = brushDiameter_ * zoom_;
         if (tool_ == Tool::Clone && cloneSource_ && !renderedDocument_.isNull() && diameter >= 2 && diameter <= 1200) {
@@ -2160,6 +2162,7 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
     const QPointF hover = cursorDocument_.value_or(QPointF());
     if (spaceHeld_) setCursor(Qt::OpenHandCursor);
     else if (hueTargeting_) setCursor(Qt::SizeHorCursor);
+    else if (filterPoint_ && document_) setCursor(Qt::CrossCursor);
     else if (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Blur
         || (tool_ == Tool::Clone && cloneSource_ && !event->modifiers().testFlag(Qt::AltModifier) && !cloneSourcePickArmed_)) setCursor(Qt::BlankCursor);
     else if (tool_ == Tool::Hand) setCursor(Qt::OpenHandCursor);
