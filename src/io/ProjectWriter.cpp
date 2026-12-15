@@ -405,6 +405,11 @@ int ProjectWriter::computeTargetVersion(const Document &document)
                : std::max(minRequired, 9);
 }
 
+QJsonObject ProjectWriter::textStyleJson(const TextStyle &style)
+{
+    return textObject(style);
+}
+
 void ProjectWriter::setWorkerDelayHook(WorkerDelayHook hook)
 {
     sSaveWorkerDelayHook = std::move(hook);

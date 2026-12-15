@@ -7,7 +7,10 @@
 #include "io/ProjectReader.h"
 #include "io/ProjectWriter.h"
 #include "rendering/LayerRenderer.h"
+#include "rendering/RasterOperations.h"
 #include "ui/CanvasWidget.h"
+#include "ui/GifTimeline.h"
+#include "ui/MovieTimeline.h"
 #include "ui/McpCompanion.h"
 #include "ui/McpConnect.h"
 
@@ -24,11 +27,13 @@
 #include <QMessageBox>
 #include <QPainter>
 #include <QPushButton>
+#include <QSet>
 #include <QTabBar>
 #include <QTimer>
 #include <QToolButton>
 
 #include <cmath>
+#include <functional>
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -76,14 +81,157 @@ void validateName(const QString &name)
     if (name.trimmed().isEmpty() || name.toUtf8().size() > 1024) fail(QObject::tr("Layer name must contain between 1 and 1024 bytes."));
 }
 
-QJsonObject merged(const QJsonObject &base, const QJsonObject &updates)
+// The adjustment kinds in macOS's order (AdjustmentKind.allCases), as get_project lists them.
+const QStringList macAdjustmentKinds = {
+    QStringLiteral("Hue/Saturation"), QStringLiteral("Levels"), QStringLiteral("Curves"), QStringLiteral("Exposure"),
+    QStringLiteral("Gradient Map"), QStringLiteral("Grain"), QStringLiteral("Add Noise"), QStringLiteral("Gaussian Blur"),
+    QStringLiteral("Motion Blur"), QStringLiteral("Invert"), QStringLiteral("Black & White"), QStringLiteral("Color Balance"),
+    QStringLiteral("Progressive Blur"), QStringLiteral("Bloom / Glow"), QStringLiteral("RGB Split"), QStringLiteral("Vignette"),
+    QStringLiteral("Lens Effects"), QStringLiteral("Tonal Contrast"), QStringLiteral("Sharpen"), QStringLiteral("Reduce Noise")};
+
+// An adjustment's settings with its kind's own filled in, as macOS shows them (EditorAutomation.populated): the
+// parameters get_project exposes and set_adjustment merges into. What the project file stores is left as it is.
+QJsonObject populated(const QJsonObject &adjustment)
 {
+    QJsonObject a = adjustment;
+    const QString kind = a.value(QStringLiteral("kind")).toString();
+    const auto slot = [&a](const char *key) { if (!a.value(QLatin1String(key)).isObject()) a.insert(QLatin1String(key), QJsonObject{}); };
+    const auto number = [&a](const char *key, double fallback) { if (!a.value(QLatin1String(key)).isDouble()) a.insert(QLatin1String(key), fallback); };
+    const auto flag = [&a](const char *key) { if (!a.value(QLatin1String(key)).isBool()) a.insert(QLatin1String(key), false); };
+    static const QStringList filterKinds = {QStringLiteral("Progressive Blur"), QStringLiteral("Bloom / Glow"), QStringLiteral("RGB Split"),
+        QStringLiteral("Vignette"), QStringLiteral("Tonal Contrast"), QStringLiteral("Lens Effects"), QStringLiteral("Sharpen"), QStringLiteral("Reduce Noise")};
+    if (kind == QLatin1String("Exposure")) slot("exposureSettings");
+    else if (kind == QLatin1String("Gradient Map")) slot("gradientMapSettings");
+    else if (kind == QLatin1String("Grain")) slot("grainSettings");
+    else if (kind == QLatin1String("Black & White")) slot("blackWhiteSettings");
+    else if (kind == QLatin1String("Color Balance")) slot("colorBalanceSettings");
+    else if (kind == QLatin1String("Gaussian Blur")) number("blurRadius", 10);
+    else if (kind == QLatin1String("Motion Blur")) { number("motionAngle", 0); number("motionDistance", 10); }
+    else if (kind == QLatin1String("Add Noise")) { number("noiseAmount", 10); flag("noiseGaussian"); flag("noiseMonochromatic"); number("noiseSeed", 0); }
+    else if (filterKinds.contains(kind)) {
+        // macOS's FilterLayerSettings encodes all of its own members for every filter layer.
+        QJsonObject f = a.value(QStringLiteral("filterLayerSettings")).toObject();
+        const auto fill = [&f](const char *key, const QJsonValue &value) { if (!f.contains(QLatin1String(key))) f.insert(QLatin1String(key), value); };
+        fill("progressiveFrom", 0.0); fill("progressiveTo", 20.0); fill("progressiveRadial", false); fill("progressiveInverted", false);
+        fill("bloomAmount", 40.0); fill("bloomRadius", 24.0); fill("rgbSplitDistance", 10.0); fill("rgbSplitBlur", 0.0);
+        fill("rgbSplitAngle", 0.0); fill("rgbSplitRadial", false); fill("rgbSplitReach", 1000.0);
+        const char *own = kind == QLatin1String("Vignette") ? "vignette" : kind == QLatin1String("Tonal Contrast") ? "tonal"
+            : kind == QLatin1String("Lens Effects") ? "lens" : kind == QLatin1String("Sharpen") ? "sharpen"
+            : kind == QLatin1String("Reduce Noise") ? "reduceNoise" : nullptr;
+        if (own && !f.value(QLatin1String(own)).isObject()) f.insert(QLatin1String(own), QJsonObject{});
+        a.insert(QStringLiteral("filterLayerSettings"), f);
+    }
+    QJsonObject result = completedAdjustmentJson(a);
+    if (kind == QLatin1String("Hue/Saturation") && !result.value(QStringLiteral("hsvSettings")).isObject())
+        result.insert(QStringLiteral("hsvSettings"),
+                      RasterOperations::hueSaturationSettingsToJson(RasterOperations::hueSaturationFromJson(result)).value(QStringLiteral("hsvSettings")));
+    return result;
+}
+
+QString joined(const QString &path, const QString &key) { return path.isEmpty() ? key : path + QLatin1Char('.') + key; }
+
+// Where `update` isn't what macOS's decoder takes in place of `base` (a number for a number, and so on), the path to
+// the first such value, as macOS's DecodingError names it ("curves.channels.Index 0.Index 1.x"); empty if it fits.
+QString typeProblem(const QJsonValue &base, const QJsonValue &update, const QString &path)
+{
+    if (base.isUndefined() || base.isNull()) return {};
+    if (base.isDouble()) {
+        if (!update.isDouble()) return path;
+        // macOS reads these as whole numbers (UInt32 seeds, Int counts).
+        static const QStringList whole = {QStringLiteral("noiseSeed"), QStringLiteral("grainSettings.seed"),
+            QStringLiteral("filterLayerSettings.lens.starPoints"), QStringLiteral("filterLayerSettings.lens.prismCopies")};
+        const double value = update.toDouble();
+        if (whole.contains(path) && (value != std::round(value) || (path.endsWith(QLatin1String("eed")) && (value < 0 || value > 4294967295.0)))) return path;
+        return {};
+    }
+    if (base.isBool()) return update.isBool() ? QString() : path;
+    if (base.isString()) return update.isString() ? QString() : path;
+    if (base.isArray()) {
+        if (!update.isArray()) return path;
+        const QJsonArray reference = base.toArray(), values = update.toArray();
+        for (qsizetype i = 0; i < values.size(); ++i) {
+            // Past the base's own items, the one in the same place of its pattern (Hue/Saturation's name, settings pairs).
+            const QJsonValue like = reference.isEmpty() ? QJsonValue(QJsonValue::Undefined) : reference.at(i % reference.size());
+            if (QString problem = typeProblem(like, values.at(i), path + QStringLiteral(".Index %1").arg(i)); !problem.isEmpty()) return problem;
+        }
+        return {};
+    }
+    if (base.isObject()) {
+        if (!update.isObject()) return path;
+        const QJsonObject reference = base.toObject(), values = update.toObject();
+        for (auto it = values.begin(); it != values.end(); ++it)
+            if (QString problem = typeProblem(reference.value(it.key()), it.value(), joined(path, it.key())); !problem.isEmpty()) return problem;
+    }
+    return {};
+}
+
+// `updates` merged into `base` as macOS merges and then decodes them: objects deep-merged, a value of the wrong type
+// refused (its path in `problem`), null clearing a setting macOS keeps optional, and keys macOS doesn't know dropped.
+QJsonObject mergedSettings(const QJsonObject &base, const QJsonObject &updates, const QString &path, QString &problem)
+{
+    static const QSet<QString> known = {QStringLiteral("kind"), QStringLiteral("hue"), QStringLiteral("saturation"), QStringLiteral("lightness"),
+        QStringLiteral("colorize"), QStringLiteral("hsvSettings"), QStringLiteral("levels"), QStringLiteral("curves"), QStringLiteral("exposureSettings"),
+        QStringLiteral("gradientMapSettings"), QStringLiteral("grainSettings"), QStringLiteral("blackWhiteSettings"), QStringLiteral("colorBalanceSettings"),
+        QStringLiteral("blurRadius"), QStringLiteral("motionAngle"), QStringLiteral("motionDistance"), QStringLiteral("noiseAmount"),
+        QStringLiteral("noiseGaussian"), QStringLiteral("noiseMonochromatic"), QStringLiteral("noiseSeed"), QStringLiteral("filterLayerSettings")};
+    static const QSet<QString> optional = {QStringLiteral("hsvSettings"), QStringLiteral("exposureSettings"), QStringLiteral("gradientMapSettings"),
+        QStringLiteral("grainSettings"), QStringLiteral("blackWhiteSettings"), QStringLiteral("colorBalanceSettings"), QStringLiteral("blurRadius"),
+        QStringLiteral("motionAngle"), QStringLiteral("motionDistance"), QStringLiteral("noiseAmount"), QStringLiteral("noiseGaussian"),
+        QStringLiteral("noiseMonochromatic"), QStringLiteral("noiseSeed"), QStringLiteral("filterLayerSettings"),
+        QStringLiteral("filterLayerSettings.progressiveStart"), QStringLiteral("filterLayerSettings.progressiveEnd"),
+        QStringLiteral("filterLayerSettings.rgbSplitCenter"), QStringLiteral("filterLayerSettings.vignette"), QStringLiteral("filterLayerSettings.tonal"),
+        QStringLiteral("filterLayerSettings.lens"), QStringLiteral("filterLayerSettings.sharpen"), QStringLiteral("filterLayerSettings.reduceNoise")};
     QJsonObject result = base;
-    for (auto it = updates.begin(); it != updates.end(); ++it) {
-        if (result.value(it.key()).isObject() && it.value().isObject()) result.insert(it.key(), merged(result.value(it.key()).toObject(), it.value().toObject()));
-        else result.insert(it.key(), it.value());
+    for (auto it = updates.begin(); it != updates.end() && problem.isEmpty(); ++it) {
+        const QString at = joined(path, it.key());
+        if (path.isEmpty() && !known.contains(it.key())) continue;
+        const QJsonValue old = base.value(it.key());
+        if (it.value().isNull()) {
+            if (optional.contains(at)) result.remove(it.key()); else problem = at;
+            continue;
+        }
+        if (old.isObject() && it.value().isObject()) { result.insert(it.key(), mergedSettings(old.toObject(), it.value().toObject(), at, problem)); continue; }
+        if (QString wrong = typeProblem(old, it.value(), at); !wrong.isEmpty()) { problem = wrong; continue; }
+        result.insert(it.key(), it.value());
     }
     return result;
+}
+
+// Why the project reader or macOS (LayerAdjustment.isValid) would refuse `adjustment`, or empty.
+QString settingsProblem(const QJsonObject &adjustment)
+{
+    if (QString problem = ProjectReader::adjustmentProblem(adjustment, ProjectWriter::currentVersion); !problem.isEmpty()) return problem;
+    return adjustmentJsonError(adjustment);
+}
+
+// The first setting out of range, by macOS's name for it and in its order (LayerAdjustment.invalidField): each one is
+// tried alone over the kind's defaults, so the reader's own rules decide.
+QString invalidField(const QJsonObject &value)
+{
+    const QJsonObject defaults = populated({{QStringLiteral("kind"), value.value(QStringLiteral("kind"))}});
+    if (!settingsProblem(defaults).isEmpty()) return {};
+    const auto tryAlone = [&](const QString &key) {
+        QJsonObject candidate = defaults;
+        if (value.contains(key)) candidate.insert(key, value.value(key)); else candidate.remove(key);
+        return !settingsProblem(candidate).isEmpty();
+    };
+    for (const char *key : {"hue", "saturation", "lightness", "hsvSettings", "levels", "curves", "exposureSettings", "gradientMapSettings",
+                            "grainSettings", "blackWhiteSettings", "colorBalanceSettings", "blurRadius", "motionAngle", "motionDistance", "noiseAmount"})
+        if (tryAlone(QLatin1String(key))) return QLatin1String(key);
+    const QJsonObject filter = value.value(QStringLiteral("filterLayerSettings")).toObject(), baseFilter = defaults.value(QStringLiteral("filterLayerSettings")).toObject();
+    static const QStringList parts = {QStringLiteral("vignette"), QStringLiteral("tonal"), QStringLiteral("lens"), QStringLiteral("sharpen"), QStringLiteral("reduceNoise")};
+    const auto tryFilter = [&](const std::function<void(QJsonObject &)> &take) {
+        QJsonObject candidateFilter = baseFilter; take(candidateFilter);
+        QJsonObject candidate = defaults; candidate.insert(QStringLiteral("filterLayerSettings"), candidateFilter);
+        return !settingsProblem(candidate).isEmpty();
+    };
+    // The shared members (positions, Progressive Blur's, Bloom's and RGB Split's numbers) are macOS's "filter".
+    if (tryFilter([&](QJsonObject &f) { for (auto it = filter.begin(); it != filter.end(); ++it) if (!parts.contains(it.key())) f.insert(it.key(), it.value()); }))
+        return QStringLiteral("filterLayerSettings.filter");
+    for (const QString &part : parts)
+        if (tryFilter([&](QJsonObject &f) { if (filter.contains(part)) f.insert(part, filter.value(part)); else f.remove(part); }))
+            return QStringLiteral("filterLayerSettings.") + part;
+    return {};
 }
 
 QString kindOf(const Layer &layer)
@@ -100,14 +248,8 @@ QString kindOf(const Layer &layer)
 QJsonObject layerJson(const Layer &layer)
 {
     const LayerTransform &t = layer.transform;
-    QJsonValue textStyle = QJsonValue::Null;
-    if (layer.text) {
-        const TextStyle &s = *layer.text;
-        textStyle = QJsonObject{{QStringLiteral("content"), s.content}, {QStringLiteral("fontName"), s.fontName}, {QStringLiteral("fontSize"), s.fontSize},
-                                {QStringLiteral("red"), s.red}, {QStringLiteral("green"), s.green}, {QStringLiteral("blue"), s.blue},
-                                {QStringLiteral("alignment"), textAlignmentToString(s.alignment)}, {QStringLiteral("tracking"), s.tracking},
-                                {QStringLiteral("leading"), s.leading}};
-    }
+    // The whole style, as the project file has it (box size, color and font runs included).
+    const QJsonValue textStyle = layer.text ? QJsonValue(ProjectWriter::textStyleJson(*layer.text)) : QJsonValue(QJsonValue::Null);
     return {{QStringLiteral("id"), layer.id.toString(QUuid::WithoutBraces).toUpper()}, {QStringLiteral("name"), layer.name},
             {QStringLiteral("parent_id"), layer.parentId ? QJsonValue(layer.parentId->toString(QUuid::WithoutBraces).toUpper()) : QJsonValue::Null},
             {QStringLiteral("visible"), layer.visible}, {QStringLiteral("kind"), kindOf(layer)}, {QStringLiteral("opacity"), layer.opacity},
@@ -116,8 +258,8 @@ QJsonObject layerJson(const Layer &layer)
                                                       {QStringLiteral("width"), t.size.width()}, {QStringLiteral("height"), t.size.height()},
                                                       {QStringLiteral("rotation"), t.rotation}, {QStringLiteral("flip_x"), t.flipX},
                                                       {QStringLiteral("flip_y"), t.flipY}}},
-            // Every setting, as the project file has it (mac EditorAutomation.populated).
-            {QStringLiteral("adjustment"), layer.adjustment.isEmpty() ? QJsonValue::Null : QJsonValue(completedAdjustmentJson(layer.adjustment))},
+            // Every setting, its kind's own filled in (mac EditorAutomation.populated).
+            {QStringLiteral("adjustment"), layer.adjustment.isEmpty() ? QJsonValue::Null : QJsonValue(populated(layer.adjustment))},
             {QStringLiteral("text_style"), textStyle},
             {QStringLiteral("shape_style"), layer.shape.isEmpty() ? QJsonValue::Null : QJsonValue(layer.shape)}};
 }
@@ -189,7 +331,7 @@ QJsonObject MainWindow::mcpProject(int index)
     const std::shared_ptr<Document> &document = session.document();
     QJsonArray layers, adjustments, blends;
     if (document) for (const Layer &layer : document->layers) layers.append(layerJson(layer));
-    for (int kind = 0; kind <= int(AdjustmentKind::ReduceNoise); ++kind) adjustments.append(adjustmentKindToString(AdjustmentKind(kind)));
+    for (const QString &kind : macAdjustmentKinds) if (adjustmentKindFromString(kind)) adjustments.append(kind);
     for (int mode = 0; mode <= int(BlendMode::Luminosity); ++mode) blends.append(blendModeToString(BlendMode(mode)));
     int frames = 0;
     if (document && document->activeLayerId)
@@ -348,8 +490,11 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
     }
     if (action == QLatin1String("save_project_copy")) {
         if (output.isEmpty() || QFileInfo::exists(output)) fail(tr("The destination already exists. Choose a new path."));
-        Document copy = *document_;
-        try { ProjectWriter::save(copy, output); } catch (const std::exception &error) { fail(QString::fromUtf8(error.what())); }
+        // Never over anything: the writer refuses if something appears there while it saves, as macOS's copy does.
+        const Document copy = *document_;
+        const SaveResult saved = ProjectWriter::saveAtomicChecked(copy, output, ExpectedDestinationState::mustBeAbsent());
+        if (saved.status == SaveResult::Status::Conflict) fail(tr("The destination already exists. Choose a new path."));
+        if (saved.status != SaveResult::Status::Success) fail(saved.errorMessage.isEmpty() ? tr("Compositor couldn’t write %1.").arg(QFileInfo(output).fileName()) : saved.errorMessage);
         return result({{QStringLiteral("completed"), true}, {QStringLiteral("path"), output}});
     }
     if (action == QLatin1String("export_png") || action == QLatin1String("preview")) {
@@ -489,10 +634,15 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
         if (!layer || layer->adjustment.isEmpty() || !args.value(QStringLiteral("settings")).isObject())
             fail(tr("Select an adjustment layer and provide a settings object."));
         const QJsonObject old = layer->adjustment;
-        const QJsonObject value = merged(completedAdjustmentJson(old), args.value(QStringLiteral("settings")).toObject());
+        // As macOS merges, decodes and checks them (EditorAutomation.mergedAdjustment), naming the setting at fault.
+        QString wrong;
+        const QJsonObject value = mergedSettings(populated(old), args.value(QStringLiteral("settings")).toObject(), QString(), wrong);
+        if (!wrong.isEmpty()) fail(tr("Invalid setting for \"%1\".").arg(wrong));
         if (value.value(QStringLiteral("kind")) != old.value(QStringLiteral("kind"))) fail(tr("Invalid setting for \"kind\"."));
-        if (const QString problem = ProjectReader::adjustmentProblem(value, ProjectWriter::currentVersion); !problem.isEmpty())
-            fail(tr("Invalid settings for this adjustment: %1").arg(problem));
+        if (!settingsProblem(value).isEmpty()) {
+            const QString field = invalidField(value);
+            fail(field.isEmpty() ? tr("Invalid settings for this adjustment.") : tr("Invalid setting for \"%1\".").arg(field));
+        }
         session_.updateAdjustment(id, value, tr("Edit %1").arg(old.value(QStringLiteral("kind")).toString()));
         return finish();
     }
@@ -533,6 +683,9 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
         const EditorSession::BrushKind kind = brush == QLatin1String("pen") ? EditorSession::BrushKind::Pen
             : brush == QLatin1String("pencil") ? EditorSession::BrushKind::Pencil : EditorSession::BrushKind::Airbrush;
         if (brush != QLatin1String("airbrush") && brush != QLatin1String("pen") && brush != QLatin1String("pencil")) fail(tr("Use airbrush, pen, or pencil for brush."));
+        // As a stroke on the canvas does, it stops a GIF or movie playing first.
+        if (gifTimeline_) gifTimeline_->stop();
+        if (movieTimeline_) movieTimeline_->stop();
         const EditorSession::BrushKind previous = session_.brushKind;
         session_.brushKind = kind;
         session_.setPenInput(1.0, false, false, false);
@@ -567,6 +720,7 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
         const int frame = args.value(QStringLiteral("frame")).toInt();
         if (!active || !active->gif || frame < 1 || frame > active->gif->frames.size())
             fail(tr("Select a GIF layer and supply a valid one-based frame number."));
+        if (gifTimeline_) gifTimeline_->stop();
         session_.selectGifFrame(active->gif->frames.at(frame - 1).index);
         canvas_->invalidateDocument();
         return finish();

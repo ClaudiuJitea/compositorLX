@@ -8,6 +8,8 @@
 
 #include <functional>
 
+namespace compositor { class ColorPickerDialog; }
+
 class QListWidget;
 class QStackedWidget;
 class QCheckBox;
@@ -49,6 +51,11 @@ private:
     LayerEffects originalEffects_;
     LayerEffects currentEffects_;
     std::function<void()> onPreview_;
+public:
+    // Runs the effect's color picker; the window sets it so a click on the canvas samples into the picker, as macOS's
+    // does. Without it the picker runs on its own.
+    std::function<int(ColorPickerDialog &)> runPicker;
+private:
     bool updating_ = false;
 
     QListWidget *effectList_ = nullptr;

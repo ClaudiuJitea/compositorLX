@@ -385,29 +385,16 @@ void MainWindow::progressiveBlurDialog()
         connect(check, &QCheckBox::toggled, &dialog, [&] { timer->start(); });
     canvas_->setProbeMode(true);
     canvas_->probeOverlay = [&](QPainter &p, const QRectF &rect, double zoom) {
-        const QPointF a = rect.topLeft() + settings.start * zoom, b = rect.topLeft() + settings.end * zoom;
-        p.setPen(QPen(Qt::white, 2));
-        p.setBrush(Qt::NoBrush);
-        p.drawLine(a, b);
-        if (settings.radial)
-            p.drawEllipse(a, QLineF(a, b).length(), QLineF(a, b).length());
-        p.drawEllipse(a, 5, 5);
-        p.drawEllipse(b, 5, 5);
+        CanvasWidget::paintProgressiveLine(p, rect.topLeft() + settings.start * zoom, rect.topLeft() + settings.end * zoom, settings.radial);
     };
     bool movesStart = false;
+    // Grabs the blurred end or the sharp start within 10 screen pixels, else starts a new line sharp at the pointer
+    // (mac EditorCanvas.beginProgressiveDrag).
     const auto press = connect(canvas_, &CanvasWidget::probePressed, &dialog, [&](QPointF point) {
         const double threshold = 10 / std::max(.001, canvas_->zoom());
-        const double toStart = QLineF(point, settings.start).length(),
-                     toEnd = QLineF(point, settings.end).length();
-        movesStart = toStart <= threshold && toStart < toEnd;
-        if (toStart > threshold && toEnd > threshold) {
-            settings.start = point;
-            settings.end = point + QPointF(0, 1);
-            movesStart = false;
-        } else if (movesStart)
-            settings.start = point;
-        else
-            settings.end = point;
+        if (QLineF(point, settings.end).length() <= threshold) movesStart = false;
+        else if (QLineF(point, settings.start).length() <= threshold) movesStart = true;
+        else { settings.start = settings.end = point; movesStart = false; }
         canvas_->update();
         timer->start();
     });
@@ -446,6 +433,12 @@ void MainWindow::progressiveBlurDialog()
 #include "io/PrintExporter.h"
 #include "io/HdrImage.h"
 #include "io/CMYK.h"
+#include "core/GifPlayback.h"
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QStyle>
+#include <QtConcurrent>
+#include <atomic>
 #include <QFileDialog>
 #include <QLabel>
 #include <QMessageBox>
@@ -542,6 +535,11 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     preview->setBackgroundBrush(QBrush(QPixmap::fromImage(checks)));
     layout->addWidget(preview, 1);
     auto *zoomRow = new QHBoxLayout;
+    // With an animated GIF, the preview plays the file as written; this pauses and resumes it (mac ExportAsSheet).
+    auto *gifPlay = new QPushButton(&dialog);
+    gifPlay->setObjectName(QStringLiteral("exportGifPlay"));
+    gifPlay->setVisible(false);
+    zoomRow->addWidget(gifPlay);
     bool fitPreview = true;
     preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -708,9 +706,132 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     const auto source = [&] { return kind() == Exr || (kind() == Png && sixteenBit->isChecked()) ? deepOriginal : original; };
     const auto setRow = [form](QWidget *field, bool visible) { form->setRowVisible(field, visible); };
     QString fileSize;
+    // The animated GIF, encoded off the GUI thread as the settings change (mac GIFExporter.encode), then played from
+    // its own decoded frames, so the preview is the file that will be written.
+    struct GifResult { QByteArray data; QVector<QImage> frames; QVector<qint64> durations; QString error; };
+    struct GifRequest { QSize size; bool loop = true, transparency = true; bool operator==(const GifRequest &) const = default; };
+    std::optional<GifRequest> gifReady, gifPending;   // what gifResult was encoded for, and what's being encoded
+    GifResult gifResult;
+    int gifGeneration = 0, gifIndex = 0;
+    bool gifPlaying = true;
+    auto gifCancel = std::make_shared<std::atomic_bool>(false);
+    QFuture<GifResult> gifFuture;
+    QFutureWatcher<GifResult> gifWatcher;
+    QGraphicsPixmapItem *shownItem = nullptr;
+    GifPlayback gifPlayback;
+    QElapsedTimer gifClock;
+    auto *gifTimer = new QTimer(&dialog);
+    gifTimer->setSingleShot(true);
+    gifTimer->setTimerType(Qt::PreciseTimer);
+    const auto showGifFrame = [&](int index) {
+        if (!shownItem || index < 0 || index >= gifResult.frames.size()) return;
+        gifIndex = index;
+        const QImage &frame = gifResult.frames[index];
+        shownItem->setPixmap(QPixmap::fromImage(frame));
+        shownItem->setScale(frame.width() > 0 ? scene->sceneRect().width() / frame.width() : 1.0);
+    };
+    const auto updateGifPlay = [&] {
+        const bool animated = kind() == Gif && gifReady && gifResult.frames.size() > 1;
+        gifPlay->setVisible(animated);
+        gifPlay->setIcon(dialog.style()->standardIcon(gifPlaying ? QStyle::SP_MediaPause : QStyle::SP_MediaPlay));
+        gifPlay->setToolTip(gifPlaying ? tr("Pause the animation preview.") : tr("Play the animation preview."));
+        gifPlay->setAccessibleName(gifPlaying ? tr("Pause animation preview") : tr("Play animation preview"));
+    };
+    const auto scheduleGif = [&] {
+        if (!gifPlayback.valid()) return;
+        gifTimer->start(int(std::max<qint64>(0, (gifPlayback.next() - gifClock.nsecsElapsed() / 1000 + 999) / 1000)));
+    };
+    const auto startGif = [&] {
+        gifTimer->stop();
+        if (!gifPlaying || !gifReady || gifResult.frames.size() < 2) return;
+        gifPlayback = GifPlayback(gifResult.durations, gifIndex, gifReady->loop);
+        gifClock.restart();
+        scheduleGif();
+    };
+    connect(gifTimer, &QTimer::timeout, &dialog, [&] {
+        const auto step = gifPlayback.advance(gifClock.nsecsElapsed() / 1000);
+        if (step.show >= 0) showGifFrame(step.show);
+        if (step.finished) { gifPlaying = false; updateGifPlay(); return; }
+        scheduleGif();
+    });
+    connect(gifPlay, &QPushButton::clicked, &dialog, [&] {
+        // Played once to its end, Play starts it again from the first frame.
+        if (!gifPlaying && gifReady && !gifReady->loop && gifIndex == gifResult.frames.size() - 1) showGifFrame(0);
+        gifPlaying = !gifPlaying;
+        updateGifPlay();
+        if (gifPlaying) startGif(); else gifTimer->stop();
+    });
+    const auto stopGifEncoding = [&] {
+        gifCancel->store(true);
+        gifCancel = std::make_shared<std::atomic_bool>(false);
+        ++gifGeneration;
+    };
+    connect(&gifWatcher, &QFutureWatcher<GifResult>::finished, &dialog, [&] {
+        if (gifWatcher.property("generation").toInt() != gifGeneration) return;
+        GifResult result = gifWatcher.result();
+        if (!gifPending) return;
+        const GifRequest request = *gifPending;
+        if (!result.error.isEmpty() || result.frames.isEmpty()) {
+            status->setText(result.error.isEmpty() ? tr("Could not render export preview.") : result.error);
+            buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+            return;
+        }
+        gifResult = std::move(result);
+        gifReady = request;
+        gifIndex = 0; gifPlaying = true;
+        showGifFrame(0);
+        summary->setText(tr("Up to 256 colors · sRGB") + QStringLiteral("    ") + QLocale().formattedDataSize(gifResult.data.size()));
+        buttons->button(QDialogButtonBox::Save)->setEnabled(true);
+        updateGifPlay();
+        startGif();
+    });
+    const auto encodeGif = [&](const QSize &size) {
+        const GifRequest request{size, gifLoop->isChecked(), gifTransparent->isChecked()};
+        if (gifReady && *gifReady == request) {
+            showGifFrame(gifIndex);
+            summary->setText(tr("Up to 256 colors · sRGB") + QStringLiteral("    ") + QLocale().formattedDataSize(gifResult.data.size()));
+            updateGifPlay(); startGif(); return;
+        }
+        stopGifEncoding();
+        gifReady.reset(); gifResult = {};
+        buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+        summary->setText(tr("Up to 256 colors · sRGB") + QStringLiteral("    ") + tr("Updating…"));
+        updateGifPlay();
+        const int generation = gifGeneration;
+        const auto cancel = gifCancel;
+        QPointer<QLabel> progressLabel(summary);
+        QPointer<QDialog> owner(&dialog);
+        gifFuture = QtConcurrent::run([snapshot = *document_, request, cancel, generation, progressLabel, owner, &gifGeneration]() {
+            GifResult result;
+            QString error;
+            const auto encoded = GifIO::encode(snapshot, request.size, request.loop, request.transparency, &error, [&](int done, int total) {
+                if (cancel->load()) return false;
+                if (done < total && owner) QMetaObject::invokeMethod(owner, [progressLabel, done, total, generation, &gifGeneration] {
+                    if (progressLabel && generation == gifGeneration)
+                        progressLabel->setText(QObject::tr("Up to 256 colors · sRGB") + QStringLiteral("    ") +
+                                               QObject::tr("Encoding frame %1 of %2…").arg(std::min(done + 1, total)).arg(total));
+                }, Qt::QueuedConnection);
+                return true;
+            });
+            if (!encoded) { result.error = cancel->load() ? QString() : error; return result; }
+            result.data = *encoded;
+            const auto animation = GifIO::read(result.data, &error);
+            if (!animation) { result.error = error; return result; }
+            for (const auto &frame : animation->frames) {
+                result.frames.append(animation->frame(frame.index));
+                result.durations.append(qint64(std::max(1, animation->delay(frame.index))) * 1000);
+            }
+            return result;
+        });
+        gifWatcher.setProperty("generation", generation);
+        gifPending = request;
+        gifWatcher.setFuture(gifFuture);
+    };
     const auto refresh = [&] {
         fileSize.clear();
+        gifTimer->stop();
         const int f = kind();
+        if (f != Gif) { stopGifEncoding(); gifReady.reset(); gifResult = {}; updateGifPlay(); }
         for (auto *channel : channels) setRow(channel, f == Pack);
         setRow(gifLoop, f == Gif); setRow(gifTransparent, f == Gif);
         // A Photoshop file keeps every layer as it is, at the document's size.
@@ -769,7 +890,15 @@ void MainWindow::exportAsDialog(bool jpegDefault)
             if (encoded && size == requested)
                 fileSize = QLocale().formattedDataSize(encoded->data.size());
         }
+        if (f == Gif && !gifTransparent->isChecked()) {
+            QImage flat(shown.size(), QImage::Format_RGB32);
+            flat.fill(Qt::white);
+            { QPainter p(&flat); p.drawImage(0, 0, shown); }
+            shown = flat;
+        }
         summary->setText(f == Psd ? tr("Layers, folders and masks kept · sRGB")
+                         : f == Pack ? tr("Each channel from a layer, read as grayscale · PNG")
+                         : f == Gif ? tr("Up to 256 colors · sRGB")
                          : f == Exr ? tr("Brighter than white kept · Transparency kept")
                          : color->currentIndex() == 1 ? tr("CMYK – %1").arg(profiles->currentText())
                          : f == Webp ? tr("Transparency kept · sRGB") + (quality->value() >= 100 ? tr(" · Lossless") : QString())
@@ -778,10 +907,13 @@ void MainWindow::exportAsDialog(bool jpegDefault)
                          + (fileSize.isEmpty() ? QString() : QStringLiteral("    ") + fileSize));
         scene->clear();
         auto *item = scene->addPixmap(QPixmap::fromImage(DeepImage::dithered(shown)));
+        shownItem = item;
         item->setScale(double(requested.width()) / shown.width());
         scene->setSceneRect(QRectF(QPointF(), QSizeF(requested)));
         if (fitPreview)
             preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
+        // GIF: the still above shows until the file's own frames are ready, which then play.
+        if (f == Gif && valid && size == requested) encodeGif(requested);
         matteButton->setEnabled(f == Jpeg || f == Pdf || color->currentIndex() == 1);
         setRow(matteButton, f == Jpeg || f == Pdf || color->currentIndex() == 1);
     };
@@ -793,6 +925,7 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         timer->start();
     });
     for (auto *channel : channels) connect(channel, &QComboBox::currentIndexChanged, timer, qOverload<>(&QTimer::start));
+    for (auto *option : {gifLoop, gifTransparent}) connect(option, &QCheckBox::toggled, timer, qOverload<>(&QTimer::start));
     connect(sixteenBit, &QCheckBox::toggled, timer, qOverload<>(&QTimer::start));
     connect(timer, &QTimer::timeout, &dialog, refresh);
     connect(matteButton, &QPushButton::clicked, &dialog, [&] {
@@ -809,6 +942,11 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     refresh();
     const int accepted = dialog.exec();
     preview->resized = {};
+    gifTimer->stop();
+    const bool gifCurrent = gifReady && *gifReady == GifRequest{QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked()};
+    const QByteArray encodedGif = gifCurrent ? gifResult.data : QByteArray();
+    stopGifEncoding();
+    gifFuture.waitForFinished();
     if (accepted != QDialog::Accepted)
         return;
     timer->stop();
@@ -843,7 +981,9 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     }
     if (kind() == Gif) {
         QString error;
-        if (!GifIO::write(*document_, path, QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked(), &error))
+        // The file previewed is the one written; encoded again only if the preview hadn't finished.
+        if (!encodedGif.isEmpty() ? !ImageExporter::writeAtomically(encodedGif, path, &error)
+                                  : !GifIO::write(*document_, path, QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked(), &error))
             QMessageBox::warning(this, tr("Could Not Export GIF"), error);
         return;
     }

@@ -564,12 +564,21 @@ void EffectsDialog::updateSwatch(QPushButton *button, const QColor &color)
 void EffectsDialog::pickColor(LayerEffectKind kind, QPushButton *button)
 {
     const QColor initial = currentEffects_.color(kind).value_or(Qt::black);
-    const QColor chosen = ColorPickerDialog::getColor(initial, this, tr("Color Picker (Effect Color)"));
-    if (chosen.isValid()) {
-        currentEffects_.setColor(kind, chosen);
-        updateSwatch(button, chosen);
+    ColorPickerDialog picker(initial, this);
+    picker.setWindowTitle(tr("Color Picker (Effect Color)"));
+    // The effect follows the color as it's picked, and Cancel puts it back (mac colorPicker .effect).
+    connect(&picker, &ColorPickerDialog::currentColorChanged, this, [this, kind, button](const QColor &next) {
+        if (!next.isValid()) return;
+        currentEffects_.setColor(kind, next.toRgb());
+        updateSwatch(button, next.toRgb());
         updatePreview();
-    }
+    });
+    if (!runPicker) picker.setCanvasSamplingHint(false);
+    const int result = runPicker ? runPicker(picker) : picker.exec();
+    const QColor chosen = result == QDialog::Accepted ? picker.selectedColor() : initial;
+    currentEffects_.setColor(kind, chosen);
+    updateSwatch(button, chosen);
+    updatePreview();
 }
 
 void EffectsDialog::loadFromEffects(const LayerEffects &effects)

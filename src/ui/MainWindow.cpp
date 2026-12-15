@@ -51,6 +51,7 @@
 #include <QAbstractItemDelegate>
 #include <QCheckBox>
 #include "ui/ColorPickerDialog.h"
+#include "core/UpdateCheck.h"
 #include <QColorSpace>
 #include <QClipboard>
 #include <QCloseEvent>
@@ -387,6 +388,8 @@ void hideLivePreview(QDialog &dialog, bool live)
         if (box->objectName() == QStringLiteral("filterPreview") || box->objectName() == QStringLiteral("levelsPreview")) { box->setChecked(true); box->hide(); }
 }
 
+double arrowStep(const QDoubleSpinBox *field);
+
 int runFloatingDialog(QDialog &dialog)
 {
     MainWindow *window = dynamic_cast<MainWindow *>(dialog.parentWidget());
@@ -403,9 +406,13 @@ int runFloatingDialog(QDialog &dialog)
         for (const QString &name : {QStringLiteral("tabBar"), QStringLiteral("transformBar"), QStringLiteral("toolRail"), QStringLiteral("inspector")}) if (QWidget *widget = window->findChild<QWidget *>(name)) { widgetStates.push_back(qMakePair(widget, widget->isEnabled())); widget->setEnabled(false); }
     }
     dialog.setWindowModality(Qt::NonModal);
-    // A filter's panel has its own undo of its settings (mac d220042); panels whose settings aren't all fields, or that
-    // macOS leaves out (Curves, Levels, Color Range, Layer Effects), say so.
-    if (!dialog.property("noPanelUndo").toBool()) PanelUndo::attach(dialog);
+    // A filter's panel has its own undo of its settings (mac d220042), and so has Hue/Saturation's (d98a747): the panels
+    // with a filter Preview, and those that ask. Panels macOS leaves out (Curves, Levels, Color Range, Layer Effects) say so.
+    const auto children = dialog.findChildren<QCheckBox *>();
+    const bool filterPanel = std::any_of(children.begin(), children.end(), [](const QCheckBox *box) { return box->objectName() == QLatin1String("filterPreview"); });
+    if ((filterPanel || dialog.property("panelUndo").toBool()) && !dialog.property("noPanelUndo").toBool()) PanelUndo::attach(dialog);
+    // Up and Down step every number field by 1, or a tenth or hundredth where its range is narrow (mac 76dca78, 675efd1).
+    for (QDoubleSpinBox *field : dialog.findChildren<QDoubleSpinBox *>()) field->setSingleStep(arrowStep(field));
     // Edit panels share one position: each opens where the last was left, keeping its top corner on the side it was
     // moved toward, and the first opens centered on the canvas's right edge, where the layers panel begins, centered
     // top to bottom, so the picture's middle stays in view (mac a62490d, 3717575). The same width for all of them, so
@@ -482,30 +489,6 @@ private:
     std::function<void()> cancel_;
     bool done_ = false;
 };
-
-// A whole number asked for in the panel (Expand, Contract, Feather); nothing when cancelled.
-std::optional<int> askInteger(QWidget *parent, const QString &title, const QString &label, int value, int minimum, int maximum)
-{
-    PanelDialog dialog(parent, title);
-    dialog.panel()->setMinimumWidth(360);
-    dialog.addLabel(title, QStringLiteral("messageTitle"), 0);
-    dialog.content()->addSpacing(14);
-    auto *row = new QHBoxLayout;
-    row->setSpacing(10);
-    QLabel *caption = PanelDialog::makeLabel(dialog.panel(), label, QStringLiteral("messageText"));
-    caption->setWordWrap(false);
-    auto *field = new QSpinBox(dialog.panel());
-    field->setRange(minimum, maximum); field->setValue(value); field->setMinimumWidth(110);
-    field->setAccessibleName(label);
-    caption->setBuddy(field);
-    row->addWidget(caption); row->addStretch(); row->addWidget(field);
-    dialog.content()->addLayout(row);
-    dialog.addButtons(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, QDialogButtonBox::Ok);
-    field->setFocus(); field->selectAll();
-    if (dialog.exec() != int(QDialogButtonBox::Ok)) return std::nullopt;
-    field->interpretText();
-    return field->value();
-}
 
 // An About window in the panel: the icon beside a heading and a few paragraphs with links, and Close.
 void showAboutPanel(QWidget *parent, const QString &title, const QIcon &icon, const QString &heading, const QString &html)
@@ -1338,6 +1321,27 @@ void MainWindow::setMessageDialogHook(std::function<std::optional<QMessageBox::S
 
 
 int MainWindow::runPortDialog(QDialog &dialog) { return runFloatingDialog(dialog); }
+
+int MainWindow::runSamplingPicker(ColorPickerDialog &picker)
+{
+    const auto previousOverride = colorSampleOverride_;
+    const auto previousPoint = canvas_->filterPoint();
+    const bool previousSampling = canvas_->pickerSampling();
+    // While the color is picked, a click samples it rather than moving a filter's point (mac EditorCanvas).
+    canvas_->setFilterPoint(std::nullopt);
+    canvas_->setPickerSampling(true);
+    picker.setCanvasSamplingHint(true);
+    QPointer<ColorPickerDialog> target(&picker);
+    colorSampleOverride_ = [this, target](const QPoint &point) {
+        if (!target || !document_) return;
+        if (const auto sampled = session_.sampleCompositeColor(QPointF(point) + QPointF(.5, .5))) target->setCurrentColor(sampled->toRgb());
+    };
+    const int result = runFloatingDialog(picker);
+    colorSampleOverride_ = previousOverride;
+    canvas_->setPickerSampling(previousSampling);
+    canvas_->setFilterPoint(previousPoint);
+    return result;
+}
 
 MainWindow::MainWindow(QWidget *parent)
     : QMainWindow(parent)
@@ -3750,21 +3754,38 @@ void MainWindow::createActions()
     auto *feather = select->addAction(tr("Feather…")); feather->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_F6));
     feather->setObjectName(QStringLiteral("commandFeatherSelection"));
     // The panels start at the amount the bar shares, and set it (mac 9986d12 SelectionAmountSheet); Feather takes up to 250.
-    const auto modify = [this](const QString &title, const QString &prompt, int maximum, const std::function<bool(int)> &apply) {
-        const std::optional<int> amount = askInteger(this, title, prompt, std::min(session_.selectionModifyAmount(), maximum), 1, maximum);
-        if (!amount) return;
-        session_.setSelectionModifyAmount(*amount);
-        if (selectionAmountField_) { const QSignalBlocker blocker(selectionAmountField_); selectionAmountField_->setValue(*amount); }
-        if (apply(*amount)) syncDocumentViews(false);
+    // They share the filter panels' floating window and layout: Amount, scrubbable, with its slider and px field.
+    const auto modify = [this](const QString &title, int maximum, const std::function<bool(int)> &apply) {
+        QDialog dialog(this);
+        dialog.setObjectName(QStringLiteral("selectionAmountPanel"));
+        dialog.setWindowTitle(title);
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *form = new QFormLayout;
+        layout->addLayout(form);
+        auto *amount = new QSpinBox(&dialog);
+        amount->setObjectName(QStringLiteral("selectionAmount"));
+        amount->setRange(1, maximum);
+        amount->setSuffix(QStringLiteral(" px"));
+        amount->setValue(std::clamp(session_.selectionModifyAmount(), 1, maximum));
+        addScrubRow(form, tr("Amount"), amount);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
+        connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        QTimer::singleShot(0, amount, [amount] { amount->setFocus(Qt::OtherFocusReason); amount->selectAll(); });
+        if (runFloatingDialog(dialog) != QDialog::Accepted) return;
+        session_.setSelectionModifyAmount(amount->value());
+        if (selectionAmountField_) { const QSignalBlocker blocker(selectionAmountField_); selectionAmountField_->setValue(amount->value()); }
+        if (apply(amount->value())) syncDocumentViews(false);
     };
     connect(expand, &QAction::triggered, this, [this, modify] {
-        modify(tr("Expand Selection"), tr("Expand by (pixels):"), 500, [this](int a) { return session_.expandSelection(a); });
+        modify(tr("Expand Selection"), 500, [this](int a) { return session_.expandSelection(a); });
     });
     connect(contract, &QAction::triggered, this, [this, modify] {
-        modify(tr("Contract Selection"), tr("Contract by (pixels):"), 500, [this](int a) { return session_.contractSelection(a); });
+        modify(tr("Contract Selection"), 500, [this](int a) { return session_.contractSelection(a); });
     });
     connect(feather, &QAction::triggered, this, [this, modify] {
-        modify(tr("Feather Selection"), tr("Feather Radius (pixels):"), 250, [this](int a) { return session_.featherSelection(a); });
+        modify(tr("Feather Selection"), 250, [this](int a) { return session_.featherSelection(a); });
     });
 
     auto *image = menuBar()->addMenu(tr("&Image"));
@@ -4544,11 +4565,14 @@ void MainWindow::exposureDialog()
 // Select > Color Range (mac c3e360a): every pixel near the colors clicked on the canvas, anywhere in the image. The
 // dialog shows the selection live; OK keeps it as one undo step, Cancel puts back the one there was.
 // View > Grid Settings... (mac 1c819d0): the grid's spacing and subdivisions, and how it is drawn. Changes show as
-// they are made; Cancel puts back what was there.
+// they are made; Cancel puts back what was there. A floating panel, as the edit panels are, and the grid shows while
+// it's open whether or not View › Show Grid is on (mac a0a0ec3 gridPreview).
 void MainWindow::gridSettingsDialog()
 {
     const LayoutGrid originalGrid = session_.layoutGrid();
     const GridAppearance originalLook = session_.gridAppearance();
+    const bool gridWasShown = session_.showsGrid();
+    if (!gridWasShown) { session_.setShowsGrid(true); canvas_->update(); }
     QDialog dialog(this); dialog.setWindowTitle(tr("Grid Settings")); dialog.setObjectName(QStringLiteral("gridSettingsDialog"));
     auto *form = new QFormLayout(&dialog);
     auto *preset = new QComboBox(&dialog); preset->setObjectName(QStringLiteral("gridColorPreset"));
@@ -4591,13 +4615,16 @@ void MainWindow::gridSettingsDialog()
         look = GridAppearance(); showFields(LayoutGrid(), look); apply();
     });
     showFields(originalGrid, originalLook);
-    if (dialog.exec() == QDialog::Accepted) {
+    const int result = runFloatingDialog(dialog);
+    if (!gridWasShown) session_.setShowsGrid(false);
+    if (result == QDialog::Accepted) {
         QSettings settings;
         settings.setValue(QStringLiteral("grid/spacing"), session_.layoutGrid().spacing); settings.setValue(QStringLiteral("grid/subdivisions"), session_.layoutGrid().subdivisions);
         settings.setValue(QStringLiteral("grid/preset"), int(look.preset)); settings.setValue(QStringLiteral("grid/customColor"), look.customColor.name());
         settings.setValue(QStringLiteral("grid/style"), int(look.style)); settings.setValue(QStringLiteral("grid/opacity"), look.opacity);
     } else { session_.setLayoutGrid(originalGrid); session_.setGridAppearance(originalLook); }
     canvas_->update();
+    updateCommandStates(); // View › Show Grid's check, as it was
 }
 
 void MainWindow::colorRangeDialog()
@@ -4674,6 +4701,7 @@ void MainWindow::hueSaturationDialog()
     if (!active || (!live && active->image.isNull())) return;
     const QUuid target = active->id;
     QDialog dialog(this); dialog.setWindowTitle(tr("Hue/Saturation")); dialog.setObjectName(QStringLiteral("hueSaturationDialog"));
+    dialog.setProperty("panelUndo", true); // its own undo of its settings, as a filter's panel has (mac d98a747)
     auto *layout = new QVBoxLayout(&dialog); auto *top = new QHBoxLayout;
     auto *range = new QComboBox(&dialog); range->addItems({tr("Master"), tr("Reds"), tr("Yellows"), tr("Greens"), tr("Cyans"), tr("Blues"), tr("Magentas")});
     range->setObjectName(QStringLiteral("hueRange")); top->addWidget(range); top->addStretch();
@@ -4840,7 +4868,8 @@ void MainWindow::curvesDialog()
         const auto &curve = settings.channels[size_t(channel->currentIndex())]; const bool valid = row >= 0 && row < curve.size();
         input->setEnabled(valid && row > 0 && row + 1 < curve.size()); output->setEnabled(valid); remove->setEnabled(valid && row > 0 && row + 1 < curve.size());
         if (valid) { const QSignalBlocker bi(input), bo(output); input->setValue(qRound(curve[row].x)); output->setValue(qRound(curve[row].y)); status->setText(tr("Input %1 · Output %2").arg(qRound(curve[row].x)).arg(qRound(curve[row].y))); }
-        else status->clear();
+        // With no point chosen there's no value to show, as macOS shows none (CurvesControls), not the last point's.
+        else { const QSignalBlocker bi(input), bo(output); input->clear(); output->clear(); status->clear(); }
     };
     graph->selectionChanged = refreshSelection; graph->changed = [&, preview] { refreshSelection(graph->selectedIndex()); preview(); };
     // On RGB, where the color channels show too, the button resets them all; on a color channel, just that one (b7153e5).
@@ -4904,9 +4933,9 @@ void MainWindow::gradientMapDialog()
         shadowButton->setStyleSheet(QStringLiteral("text-align:left;padding-left:32px;background:%1;").arg(shadows.name())); highlightButton->setStyleSheet(QStringLiteral("text-align:left;padding-left:32px;background:%1;").arg(highlights.name()));
     };
     const auto pickColor = [&](QColor &color, const QString &title) {
-        const QColor original = color; ColorPickerDialog picker(color, &dialog); picker.setWindowTitle(tr("Color Picker (%1)").arg(title)); picker.setCanvasSamplingHint(false); picker.setWindowModality(Qt::NonModal);
+        const QColor original = color; ColorPickerDialog picker(color, &dialog); picker.setWindowTitle(tr("Color Picker (%1)").arg(title));
         connect(&picker, &ColorPickerDialog::currentColorChanged, &dialog, [&](const QColor &next) { if (!next.isValid()) return; color = next.toRgb(); refreshGradient(); preview(); });
-        if (runFloatingDialog(picker) != QDialog::Accepted) { color = original; refreshGradient(); preview(); }
+        if (runSamplingPicker(picker) != QDialog::Accepted) { color = original; refreshGradient(); preview(); }
     };
     connect(shadowButton, &QPushButton::clicked, &dialog, [&] { pickColor(shadows, tr("Shadow Color")); });
     connect(highlightButton, &QPushButton::clicked, &dialog, [&] { pickColor(highlights, tr("Highlight Color")); });
@@ -5439,6 +5468,7 @@ void MainWindow::vignetteDialog()
 
     QColor edgeColor = live ? layerSettings.color : QColor(Qt::black);
     auto *colorBtn = new QPushButton(&dialog);
+    colorBtn->setObjectName(QStringLiteral("vignetteColor"));
     const auto updateSwatch = [&] {
         colorBtn->setStyleSheet(QStringLiteral("text-align:left;padding-left:12px;background:%1;color:%2;font-weight:bold;")
                                 .arg(edgeColor.name(), edgeColor.lightness() > 128 ? QStringLiteral("#000") : QStringLiteral("#fff")));
@@ -5502,15 +5532,13 @@ void MainWindow::vignetteDialog()
         const QColor originalColor = edgeColor;
         ColorPickerDialog picker(edgeColor, &dialog);
         picker.setWindowTitle(tr("Color Picker (Vignette Color)"));
-        picker.setCanvasSamplingHint(false);
-        picker.setWindowModality(Qt::NonModal);
         connect(&picker, &ColorPickerDialog::currentColorChanged, &dialog, [&](const QColor &next) {
             if (!next.isValid()) return;
             edgeColor = next.toRgb();
             updateSwatch();
             preview();
         });
-        if (runFloatingDialog(picker) != QDialog::Accepted) {
+        if (runSamplingPicker(picker) != QDialog::Accepted) {
             edgeColor = originalColor;
             updateSwatch();
             preview();
@@ -5857,19 +5885,18 @@ void MainWindow::rimLightDialog()
             swatch->setToolTip(tr("Choose this light's color"));
             swatch->setStyleSheet(QStringLiteral("background:%1;border:1px solid rgba(128,128,128,.6);border-radius:4px;").arg(settings->lights[index].color.name()));
             header->addWidget(swatch);
-            connect(swatch, &QPushButton::clicked, &dialog, [&dialog, settings, id, swatch, preview] {
+            connect(swatch, &QPushButton::clicked, &dialog, [this, &dialog, settings, id, swatch, preview] {
                 const auto light = std::find_if(settings->lights.begin(), settings->lights.end(), [id](const RimLight &l) { return l.id == id; });
                 if (light == settings->lights.end()) return;
                 const QColor before = light->color;
                 ColorPickerDialog picker(before, &dialog);
                 picker.setWindowTitle(QObject::tr("Color Picker (Rim Light)"));
-                picker.setCanvasSamplingHint(false);
                 connect(&picker, &ColorPickerDialog::currentColorChanged, &dialog, [settings, id, swatch, preview](const QColor &next) {
                     for (RimLight &l : settings->lights) if (l.id == id && next.isValid()) l.color = next.toRgb();
                     swatch->setStyleSheet(QStringLiteral("background:%1;border:1px solid rgba(128,128,128,.6);border-radius:4px;").arg(next.name()));
                     preview();
                 });
-                if (runFloatingDialog(picker) != QDialog::Accepted) {
+                if (runSamplingPicker(picker) != QDialog::Accepted) {
                     for (RimLight &l : settings->lights) if (l.id == id) l.color = before;
                     swatch->setStyleSheet(QStringLiteral("background:%1;border:1px solid rgba(128,128,128,.6);border-radius:4px;").arg(before.name()));
                     preview();
@@ -5995,15 +6022,15 @@ void MainWindow::volumetricLightDialog()
     const auto moved = connect(canvas_, &CanvasWidget::filterPointMoved, &dialog, [settings, preview](const QPointF &point) { settings->center = point; preview(); });
     connect(swatch, &QPushButton::clicked, &dialog, [&dialog, this, settings, paintSwatch, preview] {
         const QColor before = settings->color;
-        // While the light's color is being picked, a click on the canvas samples its color rather than moving the light.
-        canvas_->setFilterPoint(std::nullopt);
+        // While the light's color is being picked, a click on the canvas samples its color rather than moving the light
+        // (runSamplingPicker puts the light back on the canvas after).
         ColorPickerDialog picker(before, &dialog);
         picker.setWindowTitle(tr("Color Picker (Volumetric Light)"));
         connect(&picker, &ColorPickerDialog::currentColorChanged, &dialog, [settings, paintSwatch, preview](const QColor &next) {
             if (!next.isValid()) return;
             settings->color = next.toRgb(); paintSwatch(settings->color); preview();
         });
-        if (runFloatingDialog(picker) != QDialog::Accepted) { settings->color = before; paintSwatch(before); }
+        if (runSamplingPicker(picker) != QDialog::Accepted) { settings->color = before; paintSwatch(before); }
         preview();
     });
     auto *buttons = new QDialogButtonBox(&dialog);
@@ -6384,13 +6411,18 @@ void MainWindow::ditherDialog()
         settings->pixelShape = shape->currentIndex() == 1 ? DitherPixelShape::Dot : DitherPixelShape::Square;
         refresh();
     });
-    const auto pickColor = [&dialog, settings, toColor, swatchStyle, refresh](QPushButton *button, DitherColor DitherSettings::*field) {
-        ColorPickerDialog picker(toColor((*settings).*field), &dialog);
-        picker.setCanvasSamplingHint(false);
+    const auto pickColor = [this, &dialog, settings, toColor, swatchStyle, refresh](QPushButton *button, DitherColor DitherSettings::*field) {
+        const DitherColor before = (*settings).*field;
+        ColorPickerDialog picker(toColor(before), &dialog);
         picker.setWindowTitle(field == &DitherSettings::dark ? tr("Color Picker (Dither Dark Color)") : tr("Color Picker (Dither Light Color)"));
-        if (picker.exec() != QDialog::Accepted) return;
-        const QColor color = picker.selectedColor();
-        (*settings).*field = DitherColor{color.redF(), color.greenF(), color.blueF()};
+        // The picture follows the color as it's picked; Cancel puts it back (mac colorPicker .dither).
+        connect(&picker, &ColorPickerDialog::currentColorChanged, &dialog, [settings, field, button, swatchStyle, refresh](const QColor &next) {
+            if (!next.isValid()) return;
+            (*settings).*field = DitherColor{next.redF(), next.greenF(), next.blueF()};
+            swatchStyle(button, (*settings).*field);
+            refresh();
+        });
+        if (runSamplingPicker(picker) != QDialog::Accepted) (*settings).*field = before;
         swatchStyle(button, (*settings).*field);
         refresh();
     };
@@ -6510,6 +6542,7 @@ void MainWindow::layerEffectsDialog(const std::optional<QUuid> &layerId, std::op
         canvas_->invalidateDocument();
         canvas_->update();
     }, initialKind, adding);
+    dialog.runPicker = [this](ColorPickerDialog &picker) { return runSamplingPicker(picker); };
     dialog.setProperty("noPanelUndo", true);
     runFloatingDialog(dialog);
     syncDocumentViews();
@@ -8840,12 +8873,11 @@ void MainWindow::pickShapeColor(bool fill)
     const Layer *edited = session_.editingShapeLayer() ? session_.editingShapeLayer() : session_.editingLineLayer();
     const QColor start = fill ? (edited ? edited->shapeStyle->color() : session_.displayedShapeFill()) : session_.displayedShapeStroke();
     ColorPickerDialog picker(start, this);
-    picker.setCanvasSamplingHint(false);
     picker.setWindowTitle(fill ? tr("Color Picker (Fill Color)") : tr("Color Picker (Stroke Color)"));
     if (editing) connect(&picker, &ColorPickerDialog::currentColorChanged, this, [this, fill](const QColor &color) {
         session_.previewShapeColor(color, fill); canvas_->invalidateDocument(); canvas_->update();
     });
-    const bool accepted = picker.exec() == QDialog::Accepted;
+    const bool accepted = runSamplingPicker(picker) == QDialog::Accepted;
     session_.cancelShapeColorPreview();
     if (accepted) { if (fill) session_.pickShapeFill(picker.selectedColor()); else session_.pickShapeStroke(picker.selectedColor()); }
     syncDocumentViews();
@@ -8982,26 +9014,71 @@ void MainWindow::showAboutQt()
         "<p>Copyright © The Qt Company Ltd and other contributors.</p>").arg(QString::fromLatin1(qVersion())));
 }
 
-void MainWindow::checkForUpdates()
+void MainWindow::checkForUpdates() { runUpdateCheck(true); }
+
+void MainWindow::startAutomaticUpdateChecks()
 {
+    const auto checkIfDue = [this] {
+        QSettings settings;
+        if (!settings.value(QLatin1String(UpdateCheck::automaticKey), true).toBool()) return;
+        if (UpdateCheck::isDue(settings.value(QLatin1String(UpdateCheck::lastCheckedKey)).toDateTime(), QDateTime::currentDateTimeUtc()))
+            runUpdateCheck(false);
+    };
+    // A second after the window is up, as macOS starts Sparkle; then hourly, to catch the day passing in a long session.
+    QTimer::singleShot(1000, this, checkIfDue);
+    auto *timer = new QTimer(this);
+    timer->setInterval(60 * 60 * 1000);
+    connect(timer, &QTimer::timeout, this, checkIfDue);
+    timer->start();
+}
+
+void MainWindow::runUpdateCheck(bool userInitiated)
+{
+    if (updateCheckRunning_) return;
+    updateCheckRunning_ = true;
     auto *network = new QNetworkAccessManager(this);
     QNetworkRequest request(QUrl(QStringLiteral("https://api.github.com/repos/ClaudiuJitea/compositorLX/releases/latest")));
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("CompositorLX/%1").arg(QCoreApplication::applicationVersion()));
+    request.setTransferTimeout(30000);
     QNetworkReply *reply = network->get(request);
-    connect(reply, &QNetworkReply::finished, this, [this, reply, network] {
+    connect(reply, &QNetworkReply::finished, this, [this, reply, network, userInitiated] {
+        updateCheckRunning_ = false;
         const QByteArray payload = reply->readAll(); const QString error = reply->errorString(); const bool ok = reply->error() == QNetworkReply::NoError;
         reply->deleteLater(); network->deleteLater();
-        if (!ok) { showMessage(this, tr("Could Not Check for Updates"), tr("The release service could not be reached."), error); return; }
+        // A check nobody asked for keeps quiet when it fails, as Sparkle's scheduled checks do.
+        if (!ok) { if (userInitiated) showMessage(this, tr("Could Not Check for Updates"), tr("The release service could not be reached."), error); return; }
         const QJsonObject release = QJsonDocument::fromJson(payload).object();
         const QString tag = release.value(QStringLiteral("tag_name")).toString(); const QUrl page(release.value(QStringLiteral("html_url")).toString());
-        if (tag.isEmpty()) { showMessage(this, tr("Could Not Check for Updates"), tr("The release response was not recognized.")); return; }
-        const QVersionNumber current = QVersionNumber::fromString(QCoreApplication::applicationVersion());
-        const QVersionNumber available = QVersionNumber::fromString(tag.startsWith(QLatin1Char('v')) ? tag.mid(1) : tag);
-        if (!available.isNull() && QVersionNumber::compare(available, current) > 0) {
-            if (showMessage(this, tr("Update Available"), tr("%1 is available. You have %2.").arg(tag, QCoreApplication::applicationVersion()),
-                            tr("Open the release page to see the available downloads."), QMessageBox::Open | QMessageBox::Cancel, QMessageBox::Open) == QMessageBox::Open)
-                QDesktopServices::openUrl(page);
-        } else showMessage(this, tr("CompositorLX Is Up to Date"), tr("You are using the latest available version (%1).").arg(QCoreApplication::applicationVersion()));
+        if (tag.isEmpty()) { if (userInitiated) showMessage(this, tr("Could Not Check for Updates"), tr("The release response was not recognized.")); return; }
+        const QString running = QCoreApplication::applicationVersion();
+        QSettings settings;
+        if (!UpdateCheck::offers(tag, running, settings.value(QLatin1String(UpdateCheck::skippedKey)).toString(), userInitiated)) {
+            settings.setValue(QLatin1String(UpdateCheck::lastCheckedKey), QDateTime::currentDateTimeUtc());
+            if (updateChecked_) updateChecked_();
+            if (userInitiated) showMessage(this, tr("CompositorLX Is Up to Date"), tr("You are using the latest available version (%1).").arg(running));
+            return;
+        }
+        // An offer found in the background waits for the person to finish with an open panel, and is asked again later.
+        const auto busy = [] {
+            if (QApplication::activeModalWidget() || QApplication::activePopupWidget()) return true;
+            for (QWidget *top : QApplication::topLevelWidgets()) if (top->isVisible() && top->property("compositorFloatingEditor").toBool()) return true;
+            return false;
+        };
+        if (!userInitiated && busy()) { QTimer::singleShot(10 * 60 * 1000, this, [this] { runUpdateCheck(false); }); return; }
+        settings.setValue(QLatin1String(UpdateCheck::lastCheckedKey), QDateTime::currentDateTimeUtc());
+        if (updateChecked_) updateChecked_();
+        // macOS's update alert (UpdateDriver.showUpdateFound): the versions, what's new a line a change, and Install,
+        // Remind Me Later or Skip This Version. LX can't install itself, so its first button opens the release's downloads.
+        const QString available = UpdateCheck::version(tag).toString();
+        QStringList lines;
+        for (const QString &change : UpdateCheck::changes(release.value(QStringLiteral("body")).toString()))
+            lines.append(change == QStringLiteral("…") ? change : QStringLiteral("•  ") + change);
+        const auto choice = showMessage(this, tr("A new version of CompositorLX is available!"),
+                                        tr("CompositorLX %1 is now available — you have %2. Would you like to download it now?").arg(available, running),
+                                        lines.join(QLatin1Char('\n')), QMessageBox::Open | QMessageBox::Cancel | QMessageBox::Ignore, QMessageBox::Open,
+                                        {{QMessageBox::Open, tr("Download Update")}, {QMessageBox::Cancel, tr("Remind Me Later")}, {QMessageBox::Ignore, tr("Skip This Version")}});
+        if (choice == QMessageBox::Open) QDesktopServices::openUrl(page);
+        else if (choice == QMessageBox::Ignore) settings.setValue(QLatin1String(UpdateCheck::skippedKey), tag);
     });
 }
 

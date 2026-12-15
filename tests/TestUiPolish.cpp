@@ -12,6 +12,7 @@
 #include <QPushButton>
 #include <QToolButton>
 #include <QSpinBox>
+#include <QSlider>
 #include <QDoubleSpinBox>
 #include <QKeyEvent>
 #include <QRegularExpression>
@@ -186,9 +187,16 @@ private slots:
         QVERIFY(feather); QVERIFY(feather->isEnabled());
         const auto answer = [](int value, QDialogButtonBox::StandardButton button) {
             QTimer::singleShot(200, [value, button] {
+                // The floating Amount panel the filter panels share (mac SelectionAmountSheet).
                 for (QWidget *top : QApplication::topLevelWidgets())
-                    if (top->isVisible() && top->objectName() == QLatin1String("messageDialog")) {
-                        top->findChild<QSpinBox *>()->setValue(value);
+                    if (top->isVisible() && top->objectName() == QLatin1String("selectionAmountPanel")) {
+                        QCOMPARE(top->windowTitle(), QStringLiteral("Feather Selection"));
+                        auto *amount = top->findChild<QSpinBox *>(QStringLiteral("selectionAmount"));
+                        QCOMPARE(amount->maximum(), 250);
+                        QCOMPARE(amount->suffix(), QStringLiteral(" px"));
+                        QVERIFY(top->findChild<QSlider *>());
+                        QVERIFY(!static_cast<QDialog *>(top)->isModal());
+                        amount->setValue(value);
                         top->findChild<QDialogButtonBox *>()->button(button)->click();
                     }
             });

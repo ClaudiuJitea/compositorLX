@@ -214,6 +214,93 @@ private slots:
         QVERIFY(error(call(window, QStringLiteral("run_command"), with({{QStringLiteral("command_id"), QStringLiteral("Nope › Nothing")}}))).contains(QStringLiteral("unavailable")));
     }
 
+    // mac b869f87 EditorAutomationTests: every kind's own settings shown, partial nested updates, the bad field named;
+    // and what macOS's decoder refuses or drops (a wrong type, an unknown key) isn't stored for the file to carry.
+    void adjustmentSettingsAreShownMergedAndCheckedAsMacOSDoes()
+    {
+        mcp::setAccess(mcp::Access::Allowed);
+        MainWindow window;
+        const QString project = result(call(window, QStringLiteral("new_project"), {{QStringLiteral("width"), 120}, {QStringLiteral("height"), 80}})).value(QStringLiteral("id")).toString();
+        const auto with = [&project](QJsonObject more) { more.insert(QStringLiteral("project_id"), project); return more; };
+        const auto add = [&](const QString &kind) {
+            const QJsonObject state = result(call(window, QStringLiteral("add_adjustment"), with({{QStringLiteral("kind"), kind}})));
+            return state.value(QStringLiteral("layers")).toArray().last().toObject();
+        };
+        const auto set = [&](const QJsonObject &layer, const QJsonObject &settings) {
+            return call(window, QStringLiteral("set_adjustment"), with({{QStringLiteral("layer_id"), layer.value(QStringLiteral("id"))}, {QStringLiteral("settings"), settings}}));
+        };
+
+        // populatedAdjustmentExposesKindSpecificSettings, and the kinds macOS fills that LX had left out.
+        const QJsonObject exposure = add(QStringLiteral("Exposure"));
+        QVERIFY(exposure[QStringLiteral("adjustment")][QStringLiteral("exposureSettings")].isObject());
+        for (const auto &[kind, nested] : {std::pair{QStringLiteral("Sharpen"), QStringLiteral("sharpen")}, std::pair{QStringLiteral("Vignette"), QStringLiteral("vignette")},
+                                           std::pair{QStringLiteral("Reduce Noise"), QStringLiteral("reduceNoise")}})
+            QVERIFY2(add(kind)[QStringLiteral("adjustment")][QStringLiteral("filterLayerSettings")][nested].isObject(), qPrintable(kind));
+        const QJsonObject hsv = add(QStringLiteral("Hue/Saturation"));
+        QVERIFY(hsv[QStringLiteral("adjustment")][QStringLiteral("hsvSettings")][QStringLiteral("adjustments")].isArray());
+        const QJsonObject bloom = add(QStringLiteral("Bloom / Glow"));
+        QCOMPARE(bloom[QStringLiteral("adjustment")][QStringLiteral("filterLayerSettings")][QStringLiteral("bloomAmount")].toDouble(), 40.0);
+        QCOMPARE(bloom[QStringLiteral("adjustment")][QStringLiteral("filterLayerSettings")][QStringLiteral("bloomRadius")].toDouble(), 24.0);
+        const QJsonArray kinds = result(call(window, QStringLiteral("get_project"), with({}))).value(QStringLiteral("adjustment_kinds")).toArray();
+        QCOMPARE(kinds.size(), 20);
+        QCOMPARE(kinds.at(6).toString(), QStringLiteral("Add Noise")); // macOS's order: Grain, Add Noise, Gaussian Blur…
+
+        // mergedAdjustmentSupportsPartialNestedUpdates.
+        QVERIFY(error(set(exposure, {{QStringLiteral("exposureSettings"), QJsonObject{{QStringLiteral("exposure"), 1.25}}}})).isEmpty());
+        QCOMPARE(window.session().history().undoName(), QStringLiteral("Edit Exposure"));
+        QVERIFY(error(set(bloom, {{QStringLiteral("filterLayerSettings"), QJsonObject{{QStringLiteral("bloomAmount"), 70}}}})).isEmpty());
+
+        // mergedAdjustmentNamesInvalidField.
+        QCOMPARE(error(set(exposure, {{QStringLiteral("exposureSettings"), QJsonObject{{QStringLiteral("exposure"), 999}}}})),
+                 QStringLiteral("Invalid setting for \"exposureSettings\"."));
+        const QJsonObject sharpen = add(QStringLiteral("Sharpen"));
+        QCOMPARE(error(set(sharpen, {{QStringLiteral("filterLayerSettings"), QJsonObject{{QStringLiteral("sharpen"), QJsonObject{{QStringLiteral("amount"), QStringLiteral("loud")}}}}}})),
+                 QStringLiteral("Invalid setting for \"filterLayerSettings.sharpen.amount\"."));
+        QCOMPARE(error(set(sharpen, {{QStringLiteral("filterLayerSettings"), QJsonObject{{QStringLiteral("sharpen"), QJsonObject{{QStringLiteral("amount"), -50}}}}}})),
+                 QStringLiteral("Invalid setting for \"filterLayerSettings.sharpen\"."));
+        QCOMPARE(error(set(exposure, {{QStringLiteral("hue"), QStringLiteral("red")}})), QStringLiteral("Invalid setting for \"hue\"."));
+        QCOMPARE(error(set(exposure, {{QStringLiteral("curves"), QJsonObject{{QStringLiteral("channels"), QJsonArray{QJsonArray{QJsonObject{{QStringLiteral("x"), true}}}}}}}})),
+                 QStringLiteral("Invalid setting for \"curves.channels.Index 0.Index 0.x\"."));
+        QCOMPARE(error(set(exposure, {{QStringLiteral("levels"), QJsonValue::Null}})), QStringLiteral("Invalid setting for \"levels\"."));
+        QCOMPARE(error(set(exposure, {{QStringLiteral("kind"), QStringLiteral("Sharpen")}})), QStringLiteral("Invalid setting for \"kind\"."));
+
+        // Nothing refused was stored, a key macOS doesn't know is dropped, and null puts an optional setting back.
+        QVERIFY(error(set(exposure, {{QStringLiteral("bogus"), 1}, {QStringLiteral("exposureSettings"), QJsonObject{{QStringLiteral("gamma"), 2}}}})).isEmpty());
+        const auto stored = [&](const QJsonObject &layer) {
+            for (const Layer &candidate : window.document()->layers) if (candidate.id.toString(QUuid::WithoutBraces).compare(layer.value(QStringLiteral("id")).toString(), Qt::CaseInsensitive) == 0) return candidate.adjustment;
+            return QJsonObject();
+        };
+        QVERIFY(!stored(exposure).contains(QStringLiteral("bogus")));
+        QCOMPARE(stored(exposure)[QStringLiteral("exposureSettings")][QStringLiteral("exposure")].toDouble(), 1.25);
+        QCOMPARE(stored(exposure)[QStringLiteral("exposureSettings")][QStringLiteral("gamma")].toDouble(), 2.0);
+        QCOMPARE(stored(sharpen)[QStringLiteral("filterLayerSettings")][QStringLiteral("sharpen")][QStringLiteral("amount")].toDouble(), 100.0);
+        QVERIFY(error(set(exposure, {{QStringLiteral("exposureSettings"), QJsonValue::Null}})).isEmpty());
+        QCOMPARE(result(call(window, QStringLiteral("get_project"), with({}))).value(QStringLiteral("layers")).toArray().at(1)
+                     [QStringLiteral("adjustment")][QStringLiteral("exposureSettings")][QStringLiteral("exposure")].toDouble(), 0.0);
+    }
+
+    // get_project's text_style is the whole style, as the file has it; save_project_copy never replaces a project.
+    void textStylesAreWholeAndCopiesNeverReplace()
+    {
+        mcp::setAccess(mcp::Access::Allowed);
+        MainWindow window;
+        const QString project = result(call(window, QStringLiteral("new_project"), {{QStringLiteral("width"), 300}, {QStringLiteral("height"), 100}})).value(QStringLiteral("id")).toString();
+        const QJsonObject id{{QStringLiteral("project_id"), project}};
+        QJsonObject text = id;
+        text.insert(QStringLiteral("text"), QStringLiteral("Hello")); text.insert(QStringLiteral("x"), 10); text.insert(QStringLiteral("y"), 10);
+        text.insert(QStringLiteral("font_size"), 24); text.insert(QStringLiteral("color"), QStringLiteral("#336699"));
+        const QJsonObject style = result(call(window, QStringLiteral("add_text"), text)).value(QStringLiteral("layers")).toArray().last()[QStringLiteral("text_style")].toObject();
+        QCOMPARE(style.value(QStringLiteral("content")).toString(), QStringLiteral("Hello"));
+        QCOMPARE(style.value(QStringLiteral("fontSize")).toDouble(), 24.0);
+        QVERIFY(style.contains(QStringLiteral("alignment")) && style.contains(QStringLiteral("tracking")) && style.contains(QStringLiteral("leading")));
+
+        QTemporaryDir dir;
+        const QString copy = dir.filePath(QStringLiteral("there.comp"));
+        QVERIFY(QDir().mkpath(copy + QStringLiteral("/keep")));
+        QVERIFY(error(call(window, QStringLiteral("save_project_copy"), id, {}, copy)).contains(QStringLiteral("already exists")));
+        QVERIFY(QFileInfo(copy + QStringLiteral("/keep")).isDir());
+    }
+
     // ---- Connecting AI apps (mac MCPConnectTests) -------------------------------------------------------------------
     void connectingAddsOnlyCompositorsSectionAndDisconnectingTakesItBackOut()
     {

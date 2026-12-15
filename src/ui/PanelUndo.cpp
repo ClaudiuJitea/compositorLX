@@ -9,8 +9,11 @@
 #include <QDialog>
 #include <QDoubleSpinBox>
 #include <QKeyEvent>
+#include <QLineEdit>
+#include <QPlainTextEdit>
 #include <QRadioButton>
 #include <QSpinBox>
+#include <QTextEdit>
 #include <QTimer>
 
 namespace compositor {
@@ -143,6 +146,9 @@ bool PanelUndo::eventFilter(QObject *watched, QEvent *event)
     if (!undoKey && !redoKey) return false;
     QWidget *focus = QApplication::focusWidget();
     if (!owns(focus) && QApplication::activeWindow() != &dialog_) return false;
+    // A text field that isn't a number's keeps its own typing undo.
+    if (qobject_cast<QTextEdit *>(focus) || qobject_cast<QPlainTextEdit *>(focus)
+        || (qobject_cast<QLineEdit *>(focus) && !qobject_cast<QAbstractSpinBox *>(focus->parentWidget()))) return false;
     if (watched != focus && !(focus == nullptr && watched == &dialog_)) return false;
     // The key is the panel's, not a field's own typing undo nor the (disabled) document's.
     event->accept();

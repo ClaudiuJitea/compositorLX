@@ -6,6 +6,7 @@
 
 #include <QApplication>
 #include <QAction>
+#include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
@@ -132,7 +133,46 @@ int main(int argc, char **argv)
         action->trigger();
         QApplication::processEvents();
     }
-    // Panels opened from the menus: the About windows and a number prompt (Feather needs a selection).
+    // Curves' color channels (mac 37ff76d): Red with its curve bent, then RGB showing the changed red curve behind.
+    if (QAction *curves = window.findChild<QAction *>(QStringLiteral("cmdCurves"))) {
+        QTimer::singleShot(1200, [&] {
+            for (QWidget *top : QApplication::topLevelWidgets()) {
+                auto *dialog = qobject_cast<QDialog *>(top);
+                auto *channel = dialog && dialog->isVisible() ? dialog->findChild<QComboBox *>(QStringLiteral("curvesChannel")) : nullptr;
+                QWidget *graph = channel ? dialog->findChild<QWidget *>(QStringLiteral("curvesGraph")) : nullptr;
+                if (!graph) continue;
+                channel->setCurrentIndex(1);
+                QTest::qWait(200);
+                const QPoint from(graph->width() / 2, graph->height() / 2), to(graph->width() / 2 - 10, graph->height() / 4);
+                QTest::mousePress(graph, Qt::LeftButton, {}, from);
+                QTest::mouseMove(graph, (from + to) / 2);
+                QTest::mouseMove(graph, to);
+                QTest::mouseRelease(graph, Qt::LeftButton, {}, to);
+                QTest::qWait(300);
+                dialog->grab().save(QDir(out).filePath(QStringLiteral("dialog-curves-red.png")));
+                channel->setCurrentIndex(0);
+                QTest::qWait(300);
+                dialog->grab().save(QDir(out).filePath(QStringLiteral("dialog-curves-rgb-behind.png")));
+                dialog->reject();
+            }
+        });
+        curves->trigger();
+        QApplication::processEvents();
+    }
+    // Progressive Blur's line on the canvas while its panel is open (mac TransformOverlay.drawProgressiveLine).
+    if (QAction *progressive = window.findChild<QAction *>(QStringLiteral("cmdProgressiveBlur")); progressive && progressive->isEnabled()) {
+        QTimer::singleShot(1200, [&] {
+            for (QWidget *top : QApplication::topLevelWidgets())
+                if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible() && dialog->objectName() == QLatin1String("progressiveBlurDialog")) {
+                    QTest::qWait(300);
+                    window.grab().save(QDir(out).filePath(QStringLiteral("canvas-progressive-line.png")));
+                    dialog->reject();
+                }
+        });
+        progressive->trigger();
+        QApplication::processEvents();
+    }
+    // Panels opened from the menus: the About windows and the selection amount panel (Feather needs a selection).
     s.selectAll(); window.syncDocumentViews();
     const std::pair<const char *, const char *> panels[] = {{"&About CompositorLX", "about"}, {"About &Qt", "aboutQt"}, {"Feather…", "feather"}, {"Rendering…", "rendering"}};
     for (const auto &[text, name] : panels) {
@@ -141,7 +181,7 @@ int main(int argc, char **argv)
         if (!action) { qWarning() << "no action" << text; continue; }
         QTimer::singleShot(800, [&, name] {
             for (QWidget *top : QApplication::topLevelWidgets())
-                if (top->isVisible() && top->objectName() == QLatin1String("messageDialog")) {
+                if (top->isVisible() && (top->objectName() == QLatin1String("messageDialog") || top->objectName() == QLatin1String("selectionAmountPanel"))) {
                     top->grab().save(QDir(out).filePath(QStringLiteral("panel-") + QLatin1String(name) + QStringLiteral(".png")));
                     if (auto *dialog = qobject_cast<QDialog *>(top)) dialog->reject();
                 }

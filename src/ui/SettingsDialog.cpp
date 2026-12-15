@@ -2,6 +2,7 @@
 // to), Shortcuts and Updates, in one window opened from Edit › Settings… (Ctrl+,).
 
 #include "ui/MainWindow.h"
+#include "core/UpdateCheck.h"
 
 #include "ui/CanvasWidget.h"
 #include "ui/EditorStyle.h"
@@ -20,6 +21,8 @@
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QLabel>
+#include <QLocale>
+#include <QSettings>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStackedWidget>
@@ -242,7 +245,26 @@ void MainWindow::showSettings(int initialPage)
     auto *installed = new QLabel(tr("Installed version  %1").arg(QCoreApplication::applicationVersion()), updateCard);
     installed->setObjectName(QStringLiteral("settingsInstalledVersion"));
     updateCard->layout()->addWidget(installed);
+    // Last checked, and whether LX checks by itself (mac CompositorSettingsView's Updates: Sparkle's
+    // lastUpdateCheckDate and automaticallyChecksForUpdates).
+    auto *lastChecked = new QLabel(updateCard);
+    lastChecked->setObjectName(QStringLiteral("settingsLastChecked"));
+    const auto showLastChecked = [lastChecked] {
+        const QDateTime when = QSettings().value(QLatin1String(UpdateCheck::lastCheckedKey)).toDateTime();
+        lastChecked->setText(tr("Last checked  %1").arg(when.isValid() ? QLocale().toString(when.toLocalTime(), QLocale::ShortFormat) : tr("Never")));
+    };
+    showLastChecked();
+    updateCard->layout()->addWidget(lastChecked);
+    updateChecked_ = showLastChecked;
+    auto *line = new QFrame(updateCard); line->setFrameShape(QFrame::HLine); line->setFrameShadow(QFrame::Plain);
+    updateCard->layout()->addWidget(line);
+    auto *automatic = new QCheckBox(tr("Check for updates automatically"), updateCard);
+    automatic->setObjectName(QStringLiteral("settingsAutomaticUpdates"));
+    automatic->setChecked(QSettings().value(QLatin1String(UpdateCheck::automaticKey), true).toBool());
+    connect(automatic, &QCheckBox::toggled, this, [](bool on) { QSettings().setValue(QLatin1String(UpdateCheck::automaticKey), on); });
+    updateCard->layout()->addWidget(automatic);
     auto *check = new QPushButton(tr("Check for Updates…"), updateCard);
+    check->setObjectName(QStringLiteral("settingsCheckForUpdates"));
     connect(check, &QPushButton::clicked, this, &MainWindow::checkForUpdates);
     updateCard->layout()->addWidget(check);
     updatesLayout->addWidget(updateCard);
@@ -261,6 +283,7 @@ void MainWindow::showSettings(int initialPage)
     group->setCurrentIndex(start);
     pages->setCurrentIndex(start);
     dialog.exec();
+    updateChecked_ = {};
 }
 
 } // namespace compositor

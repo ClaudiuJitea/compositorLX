@@ -39,6 +39,10 @@ public:
         update();
     }
     [[nodiscard]] std::optional<QPointF> filterPoint() const { return filterPoint_; }
+    // While a color picker is open, a click on the canvas samples into it whatever the tool, with the Eyedropper's
+    // pointer (mac EditorCanvas: colorPicker != nil samples), so a shape or text being edited stays as it is.
+    void setPickerSampling(bool on) { pickerSampling_ = on; refreshCursor(); update(); }
+    [[nodiscard]] bool pickerSampling() const { return pickerSampling_; }
     // How much a Ctrl- or Alt-scroll zooms (mac CanvasView.wheelZoomFactor).
     [[nodiscard]] static double wheelZoomFactor(double deltaY, bool inverted);
     enum class Tool { Move, Marquee, Lasso, Wand, Crop, Brush, Eraser, Healing, Clone, Blur, Gradient, Shape, Text, Eyedropper, Hand, Zoom, Other };
@@ -128,6 +132,9 @@ public:
     [[nodiscard]] bool probeMode() const { return probeMode_; }
     void setProbeHover(bool enabled) { probeHover_ = enabled; }
     std::function<void(QPainter &, const QRectF &canvasRect, double zoom)> probeOverlay;
+    // Progressive Blur's line in view coordinates, as macOS draws it (TransformOverlay.drawProgressiveLine): a solid
+    // handle where it's sharp, a gray ring where it's fully blurred and, when radial, the dashed circle of full blur.
+    static void paintProgressiveLine(QPainter &painter, const QPointF &start, const QPointF &end, bool radial);
     void setHueTargeting(bool enabled) { hueTargeting_ = enabled; hueTargetDragging_ = false; update(); }
     void setFloatingTransform(bool enabled) { floatingTransform_ = enabled; if (!enabled) { pixelDragging_ = false; pixelDragOffset_ = {}; } update(); }
     void setPersistentTransform(bool enabled) { persistentTransform_ = enabled; update(); }
@@ -449,6 +456,7 @@ private:
     void updateMovingDistances(const QRectF &box, const QSet<QUuid> &moving);
     std::optional<QPointF> filterPoint_;
     bool filterPointDragging_ = false;
+    bool pickerSampling_ = false;
 public:
     // What's being dragged out, for the label beside the pointer (mac de6837b dragOutSize, 1315aae): a Marquee's or
     // shape's width and height at the corner being dragged, a line's length at its end, a layer's size as the Move tool

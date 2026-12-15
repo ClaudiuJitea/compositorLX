@@ -8,11 +8,18 @@
 #include "io/ProjectWriter.h"
 #include "rendering/LayerEffectsRenderer.h"
 #include "rendering/LayerRenderer.h"
+#include "ui/MainWindow.h"
 #include "ui/PanelUndo.h"
 
+#include <QAction>
+#include <QApplication>
 #include <QCheckBox>
 #include <QDialog>
 #include <QDoubleSpinBox>
+#include <QLineEdit>
+#include <QMessageBox>
+#include <QTimer>
+#include <QVBoxLayout>
 #include <QJsonDocument>
 #include <QSlider>
 #include <QJsonObject>
@@ -519,6 +526,107 @@ private slots:
         undo->undo();
         QCOMPARE(radius->value(), 20.0);
         QCOMPARE(preview->isChecked(), false);
+    }
+
+    // A text field that isn't a number's keeps its own typing undo inside a panel with undo.
+    void aTextFieldKeepsItsTypingUndo()
+    {
+        QDialog dialog;
+        auto *layout = new QVBoxLayout(&dialog);
+        auto *amount = new QDoubleSpinBox(&dialog); amount->setRange(0, 100); amount->setValue(10); layout->addWidget(amount);
+        auto *name = new QLineEdit(&dialog); layout->addWidget(name);
+        PanelUndo *undo = PanelUndo::attach(dialog);
+        dialog.show();
+        dialog.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&dialog));
+        amount->setValue(30); QCoreApplication::processEvents();
+        name->setFocus();
+        QTest::keyClicks(name, QStringLiteral("abc"));
+        QTest::keyClick(name, Qt::Key_Z, Qt::ControlModifier);
+        QVERIFY2(name->text() != QStringLiteral("abc"), "the field's own undo took the key");
+        QCOMPARE(amount->value(), 30.0);
+        QVERIFY(undo->canUndo());
+    }
+
+    // The panels' own undo is where macOS has it (d220042, d98a747 FilterPanelUndoTests): filter panels and
+    // Hue/Saturation, not every dialog; and every number field steps by macOS's ArrowStep (76dca78, 675efd1).
+    void panelUndoAndArrowStepsAreWhereMacOSHasThem()
+    {
+        MainWindow window;
+        window.resize(1200, 800);
+        window.show();
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("Panels.png"));
+        QImage picture(200, 120, QImage::Format_ARGB32); picture.fill(QColor(90, 140, 200)); QVERIFY(picture.save(path));
+        QVERIFY(window.receiveFiles({path}));
+        window.syncDocumentViews();
+        const auto openPanel = [&](const char *action, const std::function<void(QDialog &)> &check) {
+            QAction *command = window.findChild<QAction *>(QLatin1String(action));
+            QVERIFY2(command && command->isEnabled(), action);
+            bool seen = false;
+            QTimer::singleShot(300, &window, [&] {
+                for (QWidget *top : QApplication::topLevelWidgets())
+                    if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible() && static_cast<QWidget *>(dialog) != &window) { seen = true; check(*dialog); dialog->reject(); return; }
+            });
+            command->trigger();
+            QCoreApplication::processEvents();
+            QVERIFY2(seen, action);
+        };
+        openPanel("cmdHueSaturation", [](QDialog &dialog) {
+            PanelUndo *undo = dialog.findChild<PanelUndo *>();
+            QVERIFY2(undo, "Hue/Saturation has its own undo");
+            QSlider *slider = nullptr;
+            for (QSlider *candidate : dialog.findChildren<QSlider *>()) if (candidate->isEnabled() && candidate->isVisible()) { slider = candidate; break; }
+            QVERIFY(slider);
+            const int before = slider->value();
+            slider->setValue(before + (slider->maximum() > before + 20 ? 20 : -20));
+            QCoreApplication::processEvents();
+            QVERIFY(undo->canUndo());
+            undo->undo();
+            QCOMPARE(slider->value(), before);
+        });
+        openPanel("cmdGaussianBlur", [](QDialog &dialog) { QVERIFY2(dialog.findChild<PanelUndo *>(), "a filter's panel has its own undo"); });
+        openPanel("cmdImageSize", [](QDialog &dialog) { QVERIFY2(!dialog.findChild<PanelUndo *>(), "Image Size has none, as on macOS"); });
+        openPanel("cmdCurves", [](QDialog &dialog) { QVERIFY2(!dialog.findChild<PanelUndo *>(), "Curves has none, as on macOS"); });
+        openPanel("cmdExposure", [](QDialog &dialog) {
+            QCOMPARE(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("exposureStops"))->singleStep(), 1.0);   // −20…20
+            QCOMPARE(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("exposureOffset"))->singleStep(), 0.01); // −0.5…0.5
+            QCOMPARE(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("exposureGamma"))->singleStep(), 0.1);   // 0.01…9.99
+        });
+        openPanel("cmdLevels", [](QDialog &dialog) {
+            bool gamma = false;
+            for (QDoubleSpinBox *field : dialog.findChildren<QDoubleSpinBox *>())
+                if (field->maximum() == 9.99) { gamma = true; QCOMPARE(field->singleStep(), 0.1); }
+            QVERIFY(gamma);
+        });
+        // Grid Settings floats, as the edit panels do, and the grid shows while it's open (a0a0ec3).
+        QVERIFY(!window.session().showsGrid());
+        openPanel("commandGridSettings", [&window](QDialog &dialog) {
+            QCOMPARE(dialog.windowModality(), Qt::NonModal);
+            QVERIFY(window.session().showsGrid());
+        });
+        QVERIFY(!window.session().showsGrid());
+    }
+
+    // bf3ff57 SavePromptNameTests: closing an opened, edited image asks about it by its tab's name, not Untitled.
+    void theClosePromptUsesTheOpenedImagesName()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath(QStringLiteral("Beach Day.png"));
+        QImage red(8, 8, QImage::Format_ARGB32); red.fill(Qt::red); QVERIFY(red.save(path));
+        QStringList asked;
+        MainWindow::setMessageDialogHook([&asked](const QString &title, const QString &text) -> std::optional<QMessageBox::StandardButton> {
+            asked << title + QStringLiteral(": ") + text; return QMessageBox::Cancel;
+        });
+        MainWindow window;
+        window.receiveFiles({path});
+        const bool opened = window.document() != nullptr;
+        if (opened) { window.session().addBlankLayer(); window.syncDocumentViews(); }
+        const QStringList beforeClose = asked;
+        if (opened) window.close();
+        MainWindow::setMessageDialogHook(nullptr);
+        QVERIFY2(opened, qPrintable(beforeClose.join(QStringLiteral(" | "))));
+        QVERIFY2(asked.contains(QStringLiteral("Unsaved Changes: Save changes to Beach Day?")), qPrintable(asked.join(QStringLiteral(" | "))));
     }
 };
 

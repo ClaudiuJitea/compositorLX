@@ -67,6 +67,11 @@ public:
     // MCP control (mac 1.9.3): the editor answers `compositor-lx --mcp` on a socket only this user can open. The real
     // app starts it; tests call mcpPerform with a request as the companion sends it ({action, arguments, input?, output?}).
     void startMcpServer();
+    // Checks for an update a second after launch and then once a day, unless Settings › Updates turns it off (mac
+    // Sparkle with SUEnableAutomaticChecks). `userInitiated` is Help › Check for Updates: errors and "up to date" show,
+    // and a skipped version is offered again.
+    void startAutomaticUpdateChecks();
+    void runUpdateCheck(bool userInitiated);
     QJsonObject mcpPerform(const QJsonObject &request);
     // Settings: General (Appearance, MCP control and the AI apps to add Compositor to), Shortcuts and Updates.
     void showSettings(int page = 0);
@@ -210,6 +215,8 @@ private:
     void mcpAuthorize();
     QJsonObject mcpRun(const QString &action, const QJsonObject &args, const QString &input, const QString &output);
     QPointer<QLocalServer> mcpServer_;
+    bool updateCheckRunning_ = false;
+    std::function<void()> updateChecked_;   // Settings › Updates, while open, shows the new Last checked
     bool mcpHandling_ = false;
     QToolButton *alignButton_ = nullptr;
     // Destructive filter previews (C1). Large layers render on a worker from a snapshot of the document and only the
@@ -273,6 +280,9 @@ private:
     void filterLayerDialog(const QString &kind);
     void searchCommands();
     int runPortDialog(QDialog &dialog);
+    // Runs a color picker over an edit panel, floating, with a click on the canvas sampling the composited color into it
+    // (mac sampleIntoColorPicker: every picker but a dialog's, which covers the canvas).
+    int runSamplingPicker(ColorPickerDialog &picker);
     ScanlinesSettings scanlinesSettings_;
     std::optional<QPoint> layerPanStart_;
     int layerPanScroll_ = 0;

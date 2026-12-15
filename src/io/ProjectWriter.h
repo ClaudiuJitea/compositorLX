@@ -66,6 +66,8 @@ public:
     using WorkerDelayHook = std::function<void(const QString &stage, const QString &destination)>;
 
     static void setWorkerDelayHook(WorkerDelayHook hook);
+    // A text layer's style as the project file stores it (mac LayerTextStyle Codable), for MCP's get_project.
+    [[nodiscard]] static QJsonObject textStyleJson(const TextStyle &style);
 
     static void save(const Document &document, const QString &projectDirectory,
                      SaveFaultInjection fault = SaveFaultInjection::None);

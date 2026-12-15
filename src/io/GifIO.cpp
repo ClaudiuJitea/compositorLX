@@ -175,7 +175,18 @@ bool GifIO::restoreMetadata(GifAnimation &a, const QJsonObject &obj, QString *er
 
 bool GifIO::write(const Document &document, const QString &path, const QSize &size, bool loop, bool transparency, QString *error)
 {
-    const auto fail = [&](const QString &s) { if (error) *error = s; return false; };
+    const auto bytes = encode(document, size, loop, transparency, error);
+    if (!bytes) return false;
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(*bytes) != bytes->size()) { if (error) *error = file.errorString(); file.cancelWriting(); return false; }
+    if (!file.commit()) { if (error) *error = file.errorString(); return false; }
+    return true;
+}
+
+std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &size, bool loop, bool transparency, QString *error,
+                                        const std::function<bool(int, int)> &progress)
+{
+    const auto fail = [&](const QString &s) -> std::optional<QByteArray> { if (error) *error = s; return std::nullopt; };
     if (size.isEmpty() || size.width() > DocumentLimits::maxSide || size.height() > DocumentLimits::maxSide || qint64(size.width()) * size.height() > DocumentLimits::maxSurfacePixels) return fail(QStringLiteral("Invalid GIF export size."));
     struct Track { int layer; QVector<int> starts; int end = 0; };
     QVector<Track> tracks; QSet<int> boundaries{0}; int end = 0;
@@ -198,9 +209,9 @@ bool GifIO::write(const Document &document, const QString &path, const QSize &si
         if (next - starts[i] > 65535) starts.insert(i + 1, starts[i] + 65533);
         if (starts.size() > 4096) return fail(QStringLiteral("The composed animation exceeds 4096 frames."));
     }
-    QSaveFile file(path); if (!file.open(QIODevice::WriteOnly)) return fail(file.errorString());
+    QByteArray bytes; QBuffer file(&bytes); file.open(QIODevice::WriteOnly);
     int code = 0;
-    auto *gif = EGifOpen(&file, [](GifFileType *g, const GifByteType *data, int count) -> int { return int(static_cast<QSaveFile *>(g->UserData)->write(reinterpret_cast<const char *>(data), count)); }, &code);
+    auto *gif = EGifOpen(&file, [](GifFileType *g, const GifByteType *data, int count) -> int { return int(static_cast<QBuffer *>(g->UserData)->write(reinterpret_cast<const char *>(data), count)); }, &code);
     if (!gif) return fail(QStringLiteral("Could not initialize GIF encoder."));
     bool ok = true;
     EGifSetGifVersion(gif, true);
@@ -210,7 +221,9 @@ bool GifIO::write(const Document &document, const QString &path, const QSize &si
         ok = EGifPutExtensionLeader(gif, APPLICATION_EXT_FUNC_CODE) != GIF_ERROR &&
              EGifPutExtensionBlock(gif, 11, "NETSCAPE2.0") != GIF_ERROR && EGifPutExtensionBlock(gif, 3, loops) != GIF_ERROR && EGifPutExtensionTrailer(gif) != GIF_ERROR;
     }
+    bool cancelled = false;
     for (int frame = 0; ok && frame < starts.size(); ++frame) {
+        if (progress && !progress(frame, int(starts.size()))) { cancelled = true; break; }
         Document current = document;
         const int sample = frame + 1 == starts.size() ? end - 1 : starts[frame];
         for (const auto &track : tracks) {
@@ -244,7 +257,9 @@ bool GifIO::write(const Document &document, const QString &path, const QSize &si
         GifFreeMapObject(map);
     }
     if (EGifCloseFile(gif, &code) == GIF_ERROR) ok = false;
-    if (!ok) { file.cancelWriting(); return fail(QStringLiteral("GIF encoding failed.")); }
-    return file.commit() || fail(file.errorString());
+    if (cancelled) return fail(QStringLiteral("Cancelled."));
+    if (!ok) return fail(QStringLiteral("GIF encoding failed."));
+    if (progress) progress(int(starts.size()), int(starts.size()));
+    return bytes;
 }
 }

@@ -41,6 +41,32 @@
 
 namespace compositor {
 
+void CanvasWidget::paintProgressiveLine(QPainter &painter, const QPointF &start, const QPointF &end, bool radial)
+{
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setBrush(Qt::NoBrush);
+    if (radial) {
+        const double radius = QLineF(start, end).length();
+        QPen rim(QColor(0, 0, 0, 128), 2); rim.setDashPattern({2, 2});   // 4 px dashes at width 2
+        painter.setPen(rim); painter.drawEllipse(start, radius, radius);
+        QPen light(QColor(255, 255, 255, 204), 1); light.setDashPattern({4, 4});
+        painter.setPen(light); painter.drawEllipse(start, radius, radius);
+    }
+    painter.setPen(QPen(QColor(0, 0, 0, 179), 3)); painter.drawLine(start, end);
+    painter.setPen(QPen(Qt::white, 1)); painter.drawLine(start, end);
+    // Sharp: a solid handle.
+    painter.setPen(QPen(Qt::black, 1)); painter.setBrush(Qt::white);
+    painter.drawEllipse(start, 6.0, 6.0);
+    // Blurred: a ring, soft gray inside.
+    painter.setBrush(QColor(153, 153, 153, 230)); painter.setPen(Qt::NoPen);
+    painter.drawEllipse(end, 6.0, 6.0);
+    painter.setBrush(Qt::NoBrush);
+    painter.setPen(QPen(Qt::white, 2)); painter.drawEllipse(end, 5.0, 5.0);
+    painter.setPen(QPen(Qt::black, 1)); painter.drawEllipse(end, 6.0, 6.0);
+    painter.restore();
+}
+
 namespace {
 // The topmost visible text layer whose (rotated, flipped) rectangle holds `point`; folders that are hidden hide what is
 // inside them (macOS beginTextGesture: effectiveVisibleIDs and transform.contains).
@@ -544,6 +570,7 @@ void CanvasWidget::refreshCursor()
     if (spaceHeld_) setCursor(panning_ ? Qt::ClosedHandCursor : Qt::OpenHandCursor);
     else if (hueTargeting_) setCursor(Qt::SizeHorCursor);
     else if (filterPoint_ && document_) setCursor(Qt::CrossCursor);
+    else if (pickerSampling_ && document_) setCursor(eyedropperCursor());
     else if (tool_ == Tool::Hand) setCursor(panning_ ? Qt::ClosedHandCursor : Qt::OpenHandCursor); // closed for the whole pan, as on macOS
     else if (tool_ == Tool::Zoom) setCursor(zoomCursor(zoomOutMode_));
     else if (tool_ == Tool::Text) setCursor(Qt::IBeamCursor);
@@ -1283,7 +1310,7 @@ void CanvasWidget::paintCanvas(QPainter &painter)
         const QPointF point = target.topLeft() + *cloneIndicatorPosition() * zoom_;
         painter.setPen(QPen(QColor(245, 245, 245), 1)); painter.drawLine(point + QPointF(-7, 0), point + QPointF(7, 0)); painter.drawLine(point + QPointF(0, -7), point + QPointF(0, 7));
     }
-    if (cursorDocument_ && !filterPoint_ && (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Clone || tool_ == Tool::Blur)) {
+    if (cursorDocument_ && !filterPoint_ && !pickerSampling_ && (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Clone || tool_ == Tool::Blur)) {
         const QPointF center = target.topLeft() + *cursorDocument_ * zoom_;
         const qreal diameter = brushDiameter_ * zoom_;
         if (tool_ == Tool::Clone && cloneSource_ && !renderedDocument_.isNull() && diameter >= 2 && diameter <= 1200) {
@@ -1495,7 +1522,7 @@ void CanvasWidget::mousePressEvent(QMouseEvent *event)
     // Option temporarily turns Brush, Eraser, Spot Healing and Gradient into the Eyedropper (mac palettePicking).
     const bool optionPick = event->modifiers().testFlag(Qt::AltModifier) && !brushDrawing_ && !creationDragging_
         && (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Gradient);
-    if (event->button() == Qt::LeftButton && document_ && (tool_ == Tool::Eyedropper || optionPick)) {
+    if (event->button() == Qt::LeftButton && document_ && (tool_ == Tool::Eyedropper || optionPick || pickerSampling_)) {
         const QPointF position = (event->position() - canvasRect().topLeft()) / zoom_;
         samplingColor_ = true; sampleOriginal_ = paletteForeground_;
         const QPoint pixel(qFloor(position.x()), qFloor(position.y())); if (QRect(QPoint(), renderedDocument_.size()).contains(pixel)) sampleCurrent_ = renderedDocument_.pixelColor(pixel);

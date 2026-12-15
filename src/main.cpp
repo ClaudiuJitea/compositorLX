@@ -74,6 +74,7 @@ int main(int argc, char *argv[])
     window.restoreWindowState();
     window.show();
     window.startMcpServer();
+    window.startAutomaticUpdateChecks();
     // Compile the GPU pipelines on a worker once the window is up, so the first filter does not pay for it.
     QTimer::singleShot(0, [] { compositor::GpuRenderer::warmUp(); });
     if (!parser.positionalArguments().isEmpty()) window.receiveFiles(parser.positionalArguments());

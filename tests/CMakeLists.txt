@@ -244,3 +244,9 @@ add_test(NAME upstream193_tests COMMAND upstream193_tests -platform offscreen -n
 add_executable(mcp_tests TestMcp.cpp)
 target_link_libraries(mcp_tests PRIVATE compositor_ui Qt6::Test)
 add_test(NAME mcp_tests COMMAND mcp_tests -platform offscreen -nocrashhandler)
+
+# What a full audit against macOS Compositor 1.9.3 found missing (Export As GIF playback, update checks, placing filter
+# points on the canvas, sampling into color pickers, the selection amount panel).
+add_executable(parity_audit_tests TestParityAudit.cpp)
+target_link_libraries(parity_audit_tests PRIVATE compositor_ui Qt6::Test)
+add_test(NAME parity_audit_tests COMMAND parity_audit_tests -platform offscreen -nocrashhandler)

@@ -111,8 +111,7 @@ The local `Compositor/` folder is a plain copy with no `.git`, so the range was 
 - **Hard brush.** LX's hardness-100 brush used to be aliased. It now carries the one-pixel anti-aliased rim that macOS's has, and the pencil is the aliased one.
 - **Look.** The slim slider with its Liquid Glass knob, the redesigned Color Picker field, the one-swatch style, the tool rail's reset/swap glyphs, the pill grouping of icon buttons and the custom pointers are not reproduced. LX keeps Qt's widgets and the desktop's cursors. The behaviour that came with those commits (Return, live digits, swatch sampling, one picker) is ported.
 - **Layers panel drags** stay Qt's model/view drag: no half-strength row drawn by the list, and no height-split gaps under folders or over clipping groups. The drop rules (folders, clipping, copies) are LX's existing ones.
-- **Expand/Contract/Feather prompts** remain LX's modal panels, centered on the window, rather than taking the shared floating position.
-- **Volumetric Light's light color** can't be sampled from the canvas while its picker is open, because the picker is modal.
+- **Expand/Contract/Feather** became the floating Amount panel, and Volumetric Light's color picker samples the canvas, in CompositorLX 0.9.3.1 (see UPSTREAM_SYNC_1.9.3.md § Full audit).
 - **PSD** names go into the Pascal field as ASCII, `?` for the rest; the Unicode `luni` block carries the full name, as Photoshop reads it. LX's own PSD importer reads 8-bit files only, so 16-bit exports round-trip through other apps, not LX.
 - **Mac-only.** Sparkle, the update alert, Services, Core Graphics hairline fixes, macOS 26's BGRA kernel fix and CI batching.
 
