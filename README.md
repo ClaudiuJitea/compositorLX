@@ -120,7 +120,7 @@ ChatGPT's Codex, Claude and Claude Code can work in the editor you see, through 
 
 ### Private by design
 
-Pictures never leave your computer. Remove Background and depth run on bundled local models. The only automatic connection is a daily update check, which sends nothing but the app's version and can be turned off in Settings.
+CompositorLX doesn't upload your pictures. Remove Background and depth run on bundled local models. The only connection it makes by itself is a daily update check, which sends nothing but the app's version and can be turned off in Settings. If you connect an AI app, that app can see what it previews or exports from the editor, and its own privacy terms apply.
 
 ## Compatibility with the Mac app
 

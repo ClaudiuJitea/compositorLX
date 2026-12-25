@@ -104,5 +104,16 @@ What already runs on the GPU is in [GPU_ROLLOUT.md](GPU_ROLLOUT.md).
 - `scripts/ci-gpu-tests.sh`: the six renderer suites on software Vulkan (lavapipe), also with forced staging. The same suites ran under the Khronos validation layer with synchronization checks: 0 errors.
 - The packaged AppImage, driven through its MCP server: a new project, a RAW file imported without a dialog, a refused value named in the answer, and a PNG export. It bundles the x264 and x265 encoders that MOV export uses.
 - The new panels, tools and Export As were looked at in the dark and light themes with `tools/UiSnapshot.cpp`.
-- RAW developing was checked on six CC0 files from raw.pixls.us (Sony A7 III, Canon 6D, Nikon D7200, Fujifilm X-T3, Pixel 4a, iPhone 12 Pro) beside the JPEG each camera saved. With the tone curve, the mean color difference on the Sony, Canon and Nikon files is 3 to 7 (CIE76), against about 21 with LibRaw's defaults. Fujifilm's film look stays apart. A slider change took 2 to 6 ms on an 800 px preview; the first preview took 0.2 to 0.9 s.
+- RAW developing was checked on six CC0 files from raw.pixls.us, beside the JPEG each camera saved. That shows how close it comes to a camera's own picture, not to Apple's engine, which needs a Mac. Mean color difference (CIE76, at 200 px):
+
+  | | CompositorLX 1.2.1 | LibRaw's defaults |
+  | --- | ---: | ---: |
+  | Nikon D7200 | 2.7 | 19.5 |
+  | Sony A7 III | 4.3 | 24.5 |
+  | Canon 6D | 6.8 | 23.2 |
+  | Pixel 4a | 8.2 | 26.8 |
+  | iPhone 12 Pro | 9.0 | 9.0 |
+  | Fujifilm X-T3 | 17.8 | 15.2 |
+
+  The Fujifilm JPEG has the camera's film look and a darker rendering, which the developer doesn't imitate. On a 12-core laptop, the first 800 px preview took 0.2 to 0.9 s and a slider change 2 to 6 ms, or 9 to 18 ms with Noise Reduction on. A 24-megapixel file imported in 1 to 1.6 s (5.6 s for the X-Trans sensor).
 - Other speeds were not measured again for this release.
