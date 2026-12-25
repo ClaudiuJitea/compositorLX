@@ -10,6 +10,7 @@
 #include "ui/MainWindow.h"
 
 #include <QDir>
+#include <QDoubleSpinBox>
 #include <QPushButton>
 #include <QToolButton>
 #include <QMenu>
@@ -52,6 +53,8 @@ class TestTextEditing : public QObject
     static QString fixture(const QString &sub) { return QDir(QStringLiteral(FIXTURES_DIR)).filePath(sub); }
 
 private slots:
+    void lettersAreSetAsOnTheMac();
+    void sizeFieldKeepsFractions();
     void setColorSemantics();
     void setFontSemantics();
     void runsSurviveEdits();
@@ -71,6 +74,70 @@ private slots:
     void typedLettersShowInTheTextsColor();
     void typeBarColorSwatchAndEditTextButton();
 };
+
+void TestTextEditing::lettersAreSetAsOnTheMac()
+{
+    // The font's own widths, unhinted, at a size nothing rounds.
+    const auto width = [](const QString &text, double size, double tracking) {
+        TextStyle style = plainStyle(text); style.fontSize = size; style.tracking = tracking;
+        return QFontMetricsF(textStyleFont(style)).horizontalAdvance(text) / textLayoutUnit(size);
+    };
+    const QString word = QStringLiteral("nominal");
+    const double unit = width(word, 1000, 0) / 1000;
+    for (const double size : {9.0, 12.0, 13.5, 18.25, 48.0, 72.5}) {
+        const double measured = width(word, size, 0);
+        QVERIFY2(std::abs(measured / (unit * size) - 1) < .004, qPrintable(QStringLiteral("%1 px set %2 wide, not %3").arg(size).arg(measured).arg(unit * size)));
+    }
+    // A layer's box grows with the fraction too.
+    TextStyle whole = plainStyle(QStringLiteral("Fractions of a pixel add up over a line")), half = whole;
+    whole.fontSize = 13; half.fontSize = 13.5;
+    TextStyle next = whole; next.fontSize = 14;
+    QVERIFY(styledTextBoxSize(whole).width() < styledTextBoxSize(half).width());
+    QVERIFY(styledTextBoxSize(half).width() < styledTextBoxSize(next).width());
+
+    // The letters are drawn at the size they are measured at: ink fills the same share of the box.
+    const auto ink = [](const TextStyle &style) {
+        const QImage image = renderStyledText(style);
+        int left = image.width(), right = 0, top = image.height(), bottom = 0;
+        for (int y = 0; y < image.height(); ++y) for (int x = 0; x < image.width(); ++x) if (qAlpha(image.pixel(x, y)) > 60) {
+            left = std::min(left, x); right = std::max(right, x); top = std::min(top, y); bottom = std::max(bottom, y);
+        }
+        return QSizeF(right - left + 1, bottom - top + 1);
+    };
+    TextStyle large = plainStyle(QStringLiteral("Hamburg")), fraction = large;
+    large.fontSize = 405; fraction.fontSize = 40.5;
+    QVERIFY(std::abs(ink(large).width() / 10 - ink(fraction).width()) < 1.6);
+    QVERIFY(std::abs(ink(large).height() / 10 - ink(fraction).height()) < 1.6);
+
+    // Every letter carries AppKit's `.kern`: at 0 the font's pairs aren't drawn together…
+    const auto apart = [&](double tracking) { return width(QStringLiteral("AV"), 200, tracking) - width(QStringLiteral("A"), 200, tracking) - width(QStringLiteral("V"), 200, tracking); };
+    QVERIFY(std::abs(apart(0)) < .05);
+    // …and with spacing they are, by what the font says.
+    QVERIFY(apart(2) < -5);
+    // Spaced-out letters keep their ligatures, so a pair takes one space, not two.
+    QFont plain = textFontForFace(QStringLiteral("DejaVu Sans"), 100), spaced = plain;
+    setTextTracking(plain, 0); setTextTracking(spaced, 10);
+    const auto glyphs = [](const QFont &font) {
+        QTextLayout layout(QStringLiteral("fi"), font);
+        layout.beginLayout(); layout.createLine(); layout.endLayout();
+        int count = 0;
+        for (const QGlyphRun &run : layout.glyphRuns()) count += int(run.glyphIndexes().size());
+        return count;
+    };
+    QCOMPARE(glyphs(plain), glyphs(spaced));
+}
+
+void TestTextEditing::sizeFieldKeepsFractions()
+{
+    MainWindow window;
+    auto *field = window.textSizeField();
+    field->setValue(48);
+    QCOMPARE(field->cleanText(), QStringLiteral("48"));
+    field->setValue(13.5);
+    QCOMPARE(field->cleanText(), QLocale().toString(13.5));
+    QCOMPARE(field->value(), 13.5);
+    QCOMPARE(field->maximum(), 2000.0);
+}
 
 void TestTextEditing::setColorSemantics()
 {

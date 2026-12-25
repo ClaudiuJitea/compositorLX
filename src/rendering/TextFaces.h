@@ -20,8 +20,13 @@ struct TextFace {
 
 [[nodiscard]] TextFace resolveTextFace(const QString &name);
 
-// The font for `face` at `pixelSize` (rounded; Qt takes whole pixels).
+// The font for `face` at `pixelSize` (rounded; Qt takes whole pixels, see textLayoutUnit), its outlines and widths as the
+// font has them: nothing is moved to the pixel grid, as nothing is on macOS.
 [[nodiscard]] QFont textFontForFace(const QString &face, double pixelSize);
+
+// Sets `tracking` pixels between letters the way macOS Compositor does. It gives every letter AppKit's `.kern`, where 0
+// turns the font's own pair kerning off, and where spacing letters out leaves ligatures as they are.
+void setTextTracking(QFont &font, double tracking);
 
 // `face` with Bold and Italic set as asked, keeping its family. The plain face of a family is its family name.
 [[nodiscard]] QString composeTextFace(const QString &face, bool bold, bool italic);

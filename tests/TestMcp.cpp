@@ -2,14 +2,17 @@
 // MCPConnect's settings edits (mac EditorAutomationTests, MCPConnectTests).
 
 #include "core/EditorSession.h"
+#include "rendering/DeepImage.h"
 #include "ui/CanvasWidget.h"
 #include "ui/MainWindow.h"
 #include "ui/McpCompanion.h"
 #include "ui/McpConnect.h"
+#include "ui/RawDevelopDialog.h"
 
 #include <QAction>
 #include <QAbstractButton>
 #include <QMessageBox>
+#include <QDialog>
 #include <QDir>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,6 +20,7 @@
 #include <QStandardPaths>
 #include <QTabBar>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtTest>
 
 using namespace compositor;
@@ -111,6 +115,53 @@ private slots:
         QCOMPARE(mcp::access(), mcp::Access::Denied);
         // Asked once: now it just says no.
         QVERIFY(error(call(window, QStringLiteral("list_projects"))).contains(QStringLiteral("MCP control is off")));
+    }
+
+    // RAW files without the Develop dialog (mac 5aa5fd5, EditorAutomationTests).
+    void rawFilesAreDevelopedUnattended()
+    {
+        mcp::setAccess(mcp::Access::Allowed);
+        const QString photo = QStringLiteral(FIXTURES_DIR "/raw/sample.kdc");
+        MainWindow window;
+        QTemporaryDir dir;
+        const QString png = dir.filePath(QStringLiteral("plain.png"));
+        QImage plain(8, 8, QImage::Format_ARGB32); plain.fill(Qt::red);
+        QVERIFY(plain.save(png));
+        const QString project = result(call(window, QStringLiteral("new_project"), {{QStringLiteral("width"), 256}, {QStringLiteral("height"), 256}})).value(QStringLiteral("id")).toString();
+        const auto import = [&](const QString &file, const QJsonValue &raw) {
+            return call(window, QStringLiteral("import_media"), {{QStringLiteral("project_id"), project}, {QStringLiteral("raw"), raw}}, file);
+        };
+        // The Develop dialog would wait for an answer: it may not open.
+        int dialogs = 0;
+        QTimer watch;
+        connect(&watch, &QTimer::timeout, &window, [&] { if (auto *open = dynamic_cast<RawDevelopDialog *>(QApplication::activeModalWidget())) { ++dialogs; open->reject(); } });
+        watch.start(50);
+        const int before = window.session().history().undoCount();
+        QJsonObject reply = import(photo, QJsonObject());
+        QVERIFY2(error(reply).isEmpty(), qPrintable(error(reply)));
+        QCOMPARE(result(reply).value(QStringLiteral("layers")).toArray().size(), 1);
+        const QImage asShot = window.session().activeLayer()->image;
+        QVERIFY(DeepImage::isDeep(asShot) && !DeepImage::isHDR(asShot));
+        reply = import(photo, QJsonObject{{QStringLiteral("exposure"), 1}});
+        QVERIFY2(error(reply).isEmpty(), qPrintable(error(reply)));
+        const QImage brighter = window.session().activeLayer()->image;
+        QCOMPARE(brighter.size(), asShot.size());
+        QVERIFY(brighter != asShot);
+        QCOMPARE(window.session().history().undoCount(), before + 2);
+        // Each wrong field is named, and nothing is added.
+        const QPair<QString, QJsonValue> wrong[] = {{QStringLiteral("unknown"), 1}, {QStringLiteral("exposure"), true}, {QStringLiteral("temperature"), 1999}, {QStringLiteral("boost"), 1.1},
+                                                    {QStringLiteral("tint"), QStringLiteral("5")}, {QStringLiteral("lens_correction"), 1}, {QStringLiteral("highlight_recovery"), 1}};
+        for (const auto &[key, value] : wrong) {
+            const QString said = error(import(photo, QJsonObject{{key, value}}));
+            QVERIFY2(said.contains(QStringLiteral("raw.") + key), qPrintable(key + QStringLiteral(": ") + said));
+        }
+        QVERIFY(!error(import(photo, QJsonValue::Null)).isEmpty());
+        QVERIFY(!error(import(png, QJsonObject())).isEmpty());
+        QCOMPARE(window.session().history().undoCount(), before + 2);
+        QCOMPARE(dialogs, 0);
+        // Without `raw`, the dialog opens for the person at the app.
+        call(window, QStringLiteral("import_media"), {{QStringLiteral("project_id"), project}}, photo);
+        QCOMPARE(dialogs, 1);
     }
 
     void toolsEditTheProjectInTheWindow()

@@ -14,8 +14,16 @@ struct CMYKProfile {
 };
 namespace CMYK
 {
+// Every CMYK profile there is to choose, by name. Read once, and again when a folder has changed since.
 QVector<CMYKProfile> installed();
+// The profile proofing and CMYK export use: the one last chosen, or a generic one.
 std::optional<CMYKProfile> chosen();
+std::optional<CMYKProfile> chosen(const QVector<CMYKProfile> &from);
+// For a CMYK file that names no profile: macOS's Generic CMYK, or Ghostscript's default here.
+std::optional<CMYKProfile> generic(const QVector<CMYKProfile> &from = installed());
+// A file came in as CMYK through `profile`: kept, as Load Profile keeps one, and chosen, so proofing and CMYK export go
+// back to the inks it was made for.
+CMYKProfile adopt(const CMYKProfile &profile);
 bool choose(const CMYKProfile &profile);
 std::optional<CMYKProfile> load(const QString &path);
 QByteArray inks(const QImage &source, const CMYKProfile &profile, const QColor &matte = Qt::white);

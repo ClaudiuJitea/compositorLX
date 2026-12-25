@@ -9334,9 +9334,9 @@ void TestProjectFormat::testSection10CropGapsAndSelectionInitialization()
     QVERIFY(cancelBtn);
 
     // -------------------------------------------------------------
-    // 1. Ratio Presets (macOS CropControls.swift, grouped by shape: 8 ratios, 4 separators, Custom…)
+    // 1. Ratio Presets (macOS CropControls.swift, grouped by shape: 8 ratios, Perspective, 4 separators, Custom…)
     // -------------------------------------------------------------
-    QCOMPARE(cropRatio->count(), 13);
+    QCOMPARE(cropRatio->count(), 14);
     const auto choose = [cropRatio](const QString &ratio) { cropRatio->setCurrentIndex(cropRatio->findData(ratio)); };
 
     // Switch to Crop tool
@@ -10253,7 +10253,7 @@ void TestProjectFormat::testSection10NumericScrubInteractionAndParity()
         ScrubLabel *textSizeLabel = window.textSizeLabel();
         ScrubLabel *textTrackingLabel = window.textTrackingLabel();
         ScrubLabel *textLeadingLabel = window.textLeadingLabel();
-        QSpinBox *textSizeField = window.textSizeField();
+        QDoubleSpinBox *textSizeField = window.textSizeField();
         QDoubleSpinBox *textTrackingField = window.textTrackingField();
         QDoubleSpinBox *textLeadingField = window.textLeadingField();
         QVERIFY(textSizeLabel);

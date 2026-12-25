@@ -298,7 +298,7 @@ class TestUpstream15 : public QObject
         QCOMPARE(reinterpret_cast<const QRgba64 *>(image.constScanLine(0))[400].red(),quint16(30400));
         const QImage preview(path+"/QuickLook/Preview.jpg"); QVERIFY(!preview.isNull()); QCOMPARE(preview.size(),QSize(512,8));
     }
-    void layerDropIntoAnotherCanvasUsesThePointerAndKeepsDepth()
+    void layerDropIntoAnotherCanvasKeepsItsPlaceAndDepth()
     {
         EditorSession source,target;source.createDocument(128,80);source.insertImage(gradient16(64,8),"Source");
         source.activeLayer()->transform.rotation=25;
@@ -315,7 +315,9 @@ class TestUpstream15 : public QObject
         QDropEvent drop(QPointF(point),Qt::CopyAction,&mime,Qt::LeftButton,Qt::NoModifier);QApplication::sendEvent(&window,&drop);QVERIFY(drop.isAccepted());
         QCOMPARE(window.document()->layers.size(),2);const Layer *copied=window.session().activeLayer();
         QVERIFY(DeepImage::isDeep(copied->image));QCOMPARE(copied->transform.rotation,25.0);
-        QVERIFY(QLineF(copied->transform.center(),QPointF(100,70)).length()<1);
+        // The same offset from the canvas center as in its own project, wherever it's let go (mac 2.1).
+        const Layer &original=source.document()->layers.last();
+        QVERIFY(QLineF(copied->transform.center()-QPointF(150,100),original.transform.center()-QPointF(64,40)).length()<1);
         window.session().undo();window.syncDocumentViews();QCOMPARE(window.document()->layers.size(),1);
     }
     void canvasRotationPixelsAndUndo()
@@ -594,7 +596,8 @@ class TestUpstream15 : public QObject
         QImage image = solid(20, 20, Qt::transparent);
         {
             QPainter p(&image);
-            p.fillRect(6, 6, 8, 8, Qt::red);
+            p.fillRect(6, 6, 4, 8, Qt::red);
+            p.fillRect(10, 6, 4, 8, Qt::blue);
         }
         s.insertImage(image, "Blur");
         QVERIFY(s.applyGaussianBlur(3, true));
@@ -747,7 +750,7 @@ class TestUpstream15 : public QObject
         EditorSession s;
         s.createDocument(32, 32);
         s.insertImage(solid(32, 32, Qt::red), "Solid");
-        QVERIFY(s.applyGaussianBlur(5));
+        QVERIFY(!s.applyGaussianBlur(5));   // one color to every edge of the canvas: nothing changes
         const QImage shown = LayerRenderer::flattened(*s.document());
         QCOMPARE(shown.pixelColor(0, 0), QColor(Qt::red));
         QCOMPARE(shown.pixelColor(31, 31), QColor(Qt::red));
@@ -909,8 +912,9 @@ class TestUpstream15 : public QObject
         };
         inspect([](QDialog *dialog) {
             auto *format = dialog->findChild<QComboBox *>("exportFormat");
-            QCOMPARE(format->findText("OpenEXR"), -1);
-            QCOMPARE(format->itemText(0), QStringLiteral("JPEG"));
+            QCOMPARE(format->findText("EXR"), -1);
+            QCOMPARE(format->itemText(0), QStringLiteral("JPEG"));   // side by side with PNG on macOS, JPEG first
+            QCOMPARE(format->itemText(1), QStringLiteral("PNG"));
             QVERIFY(format->findText("GIF") > format->findText("PDF"));
             format->setCurrentIndex(format->findText("PNG"));
             QApplication::processEvents();
@@ -925,13 +929,13 @@ class TestUpstream15 : public QObject
             auto *sixteen = dialog->findChild<QCheckBox *>("exportSixteenBit");
             QVERIFY(sixteen->isVisibleTo(dialog));
             QVERIFY(!sixteen->isChecked());
-            QCOMPARE(format->findText("OpenEXR"), -1);
+            QCOMPARE(format->findText("EXR"), -1);
         });
         QImage hdr(64, 8, QImage::Format_RGBA16FPx4_Premultiplied);
         hdr.fill(QColor(255, 128, 0));
         session.insertImage(hdr, "HDR");
         window.syncDocumentViews();
-        inspect([](QDialog *dialog) { QVERIFY(dialog->findChild<QComboBox *>("exportFormat")->findText("OpenEXR") >= 0); });
+        inspect([](QDialog *dialog) { QVERIFY(dialog->findChild<QComboBox *>("exportFormat")->findText("EXR") >= 0); });
     }
     void navigatorStartsOffAndIsRemembered()
     {

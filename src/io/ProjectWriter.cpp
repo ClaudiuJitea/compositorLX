@@ -1,4 +1,5 @@
 #include "io/ProjectWriter.h"
+#include "core/ParallelWork.h"
 #include "io/GifIO.h"
 #include "io/HdrImage.h"
 #include "io/ImageExporter.h"
@@ -7,6 +8,11 @@
 #include "io/AdjustmentJson.h"
 #include "io/ProjectReader.h"
 
+#include <QBuffer>
+#include <QColorSpace>
+#include <QMutex>
+#include <QHash>
+#include <QFile>
 #include <QDir>
 #include <QFileInfo>
 #include <QJsonArray>
@@ -362,6 +368,73 @@ void validateAdjustmentSettings(const QJsonObject &adj, int version)
     }
 }
 
+// A layer's image or mask to be saved.
+struct LayerFile {
+    QString name;
+    QImage image;
+    bool isMask = false, hdr = false;
+};
+
+// A layer's file as last saved, and which pixels it was made from. An image's key changes with every change to its pixels and
+// is never given out twice, so the same key means the same file; no pixels are kept alive.
+struct SavedFile {
+    QString name;
+    qint64 key = 0;
+    QColorSpace space;
+    QByteArray data;
+};
+// Most saves follow a change to a layer or two: the others' files go out again as they were, not compressed anew (mac
+// ProjectStore.encode). At most 1/64 of the memory: 256 MB with 16 GB. Newest first.
+QVector<SavedFile> savedFiles;
+QMutex savedFilesLock;
+
+QByteArray encoded(const LayerFile &file)
+{
+    if (file.hdr) return HdrImage::encode(file.image).value_or(QByteArray());
+    QByteArray data;
+    QBuffer buffer(&data);
+    buffer.open(QIODevice::WriteOnly);
+    if (!(file.isMask ? file.image : DeepImage::canonical(file.image)).save(&buffer, "PNG")) return {};
+    return data;
+}
+
+// The files in `folder`, the layers changed since they were last saved compressed several at once.
+void writeLayerFiles(const QVector<LayerFile> &files, const QDir &folder)
+{
+    QHash<QString, SavedFile> known;
+    {
+        QMutexLocker lock(&savedFilesLock);
+        for (const SavedFile &file : std::as_const(savedFiles)) known.insert(file.name, file);
+    }
+    qint64 largest = 0;
+    for (const LayerFile &file : files) largest = std::max(largest, qint64(file.image.width()) * file.image.height());
+    const auto made = ParallelWork::map(files, largest, [&](const LayerFile &file) {
+        const auto saved = known.constFind(file.name);
+        const bool same = saved != known.constEnd() && saved->key == file.image.cacheKey() && saved->space == file.image.colorSpace();
+        const QByteArray data = same ? saved->data : encoded(file);
+        if (data.isEmpty()) fail(file.isMask ? QStringLiteral("a layer mask could not be encoded") : QStringLiteral("a layer image could not be encoded"));
+        if (data.size() > 512LL * 1024 * 1024) fail(QStringLiteral("a layer image is too large to save"));
+        QFile out(folder.filePath(file.name));
+        if (!out.open(QIODevice::WriteOnly) || out.write(data) != data.size() || !out.flush()) fail(QStringLiteral("a layer image could not be written"));
+        return SavedFile{file.name, file.image.cacheKey(), file.image.colorSpace(), data};
+    });
+    // This project's files first; then others', while there's room.
+    static const qint64 room = DocumentLimits::physicalMemoryBytes() / 64;
+    QMutexLocker lock(&savedFilesLock);
+    QVector<SavedFile> kept;
+    QSet<QString> names;
+    qint64 bytes = 0;
+    const auto keep = [&](const SavedFile &file) {
+        if (names.contains(file.name) || bytes + file.data.size() > room) return;
+        names.insert(file.name);
+        bytes += file.data.size();
+        kept.append(file);
+    };
+    for (const SavedFile &file : made) keep(file);
+    for (const SavedFile &file : std::as_const(savedFiles)) keep(file);
+    savedFiles = kept;
+}
+
 } // namespace
 
 ProjectWriteError::ProjectWriteError(const QString &message, bool isConflict)
@@ -571,6 +644,7 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
     if (!root.mkdir(QStringLiteral("images"))) fail(QStringLiteral("the image folder cannot be created"));
 
     QJsonArray layers;
+    QVector<LayerFile> layerFiles;
 
     for (const Layer &layer : document.layers) {
         if (layer.id.isNull() || layer.name.trimmed().isEmpty() || !layer.transform.isValid()) {
@@ -648,15 +722,11 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
         if(layer.shapeStyle&&layer.shapeStyle->smoothing.value_or(false)&&targetVersion<14)
             fail(QStringLiteral("Smooth corners require project format version 14."));
 
-        // Save image if present
+        // The image, if there is one: its file is made below, with the others'.
         if (!layer.image.isNull() && !layer.group) {
             const bool hdr=DeepImage::isHDR(layer.image);
             const QString fileName=uuid(layer.id)+(hdr?QStringLiteral(".exr"):QStringLiteral(".png"));
-            const QString path=root.filePath(QStringLiteral("images/")+fileName);
-            const auto exr=hdr?HdrImage::encode(layer.image):std::optional<QByteArray>{};
-            if (hdr ? (!exr || !ImageExporter::writeAtomically(*exr,path)) : !DeepImage::canonical(layer.image).save(path,"PNG")) {
-                fail(QStringLiteral("a layer image could not be encoded"));
-            }
+            layerFiles.append({fileName, layer.image, false, hdr});
             value.insert(QStringLiteral("imageFile"), fileName);
         }
 
@@ -665,9 +735,7 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
         if (canHaveMask) {
             if (totalMaskPixels > DocumentLimits::documentPixelBudget()) fail(QStringLiteral("the mask pixel limit is exceeded"));
             const QString maskFileName = uuid(layer.id) + QStringLiteral(".mask.png");
-            if (!layer.mask.save(root.filePath(QStringLiteral("images/") + maskFileName), "PNG")) {
-                fail(QStringLiteral("a layer mask could not be encoded"));
-            }
+            layerFiles.append({maskFileName, layer.mask, true, false});
             value.insert(QStringLiteral("maskFile"), maskFileName);
             value.insert(QStringLiteral("maskEnabled"), layer.maskEnabled);
             value.insert(QStringLiteral("maskLinked"), layer.maskLinked);
@@ -678,6 +746,7 @@ SaveResult ProjectWriter::saveAtomicChecked(const Document &document,
 
         layers.append(value);
     }
+    writeLayerFiles(layerFiles, QDir(root.filePath(QStringLiteral("images"))));
 
     QJsonObject manifest;
     manifest.insert(QStringLiteral("format"), QStringLiteral("com.compositor.project"));

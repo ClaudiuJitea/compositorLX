@@ -879,7 +879,7 @@ std::optional<PSDTextRendered> render(const PSDTextSource &source)
     QPointF anchor(kTextPadding, kTextPadding);
     if (!source.anchorIsFrame) {
         // First baseline: the line's height less the face's descent, below the padding.
-        const double descent = QFontMetricsF(textStyleFont(source.style)).descent();
+        const double descent = textStyleDescent(source.style);
         const double baseline = kTextPadding + textLineHeight(source.style) - descent;
         const double x = source.style.alignment == TextAlignment::Left ? kTextPadding
                        : source.style.alignment == TextAlignment::Center ? size.width() / 2 : size.width() - kTextPadding;

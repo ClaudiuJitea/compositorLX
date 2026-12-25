@@ -36,8 +36,16 @@ public:
     static bool pixelSize(const QString &filePath, int &width, int &height);
     static std::optional<RawDevelopSettings> asShot(const QString &filePath);
     static QString lensProfile(const QString &filePath);
+    // Whether a layer of `pixels` may be developed ahead of time: at 12 bytes a pixel, within a sixteenth of the memory
+    // there is (mac RawImporter.canPrepare).
+    static bool canPrepare(qint64 pixels, qint64 memory = physicalMemory());
+    static qint64 physicalMemory();
+    // The photo at `settings`: a 16-bit layer's pixels at full size, as on macOS, or with `limit` an 8-bit preview no
+    // longer than that on a side. The last preview's decoded frame is held, so another of the same file is quick.
     static QImage develop(const QString &filePath, const RawDevelopSettings &settings, int limit = 0,
                           std::atomic<bool> *cancelled = nullptr, qint64 pixelBudget = MaxOutputPixels);
+    // Lets go of the frame held for `filePath`'s previews.
+    static void release(const QString &filePath);
 };
 
 } // namespace compositor

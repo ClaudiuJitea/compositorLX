@@ -1,4 +1,5 @@
 #include "io/ImageImporter.h"
+#include "io/CMYK.h"
 #include "io/HdrImage.h"
 #include "io/SvgImporter.h"
 #include "core/DocumentLimits.h"
@@ -15,7 +16,7 @@
 
 namespace compositor {
 
-QImage ImageImporter::read(const QString &path, QString *error)
+QImage ImageImporter::read(const QString &path, QString *error, QByteArray *cmykProfile)
 {
     if (SvgImporter::matches(path)) {
         return SvgImporter::read(path, std::nullopt, DocumentLimits::documentPixelBudget(), error);
@@ -118,6 +119,28 @@ QImage ImageImporter::read(const QString &path, QString *error)
     if (image.width() > 30000 || image.height() > 30000 || qint64(image.width()) * image.height() > DocumentLimits::documentPixelBudget()) {
         if (error) *error = QStringLiteral("unsupported dimensions");
         return {};
+    }
+    // Inks go through the profile as they do for a Photoshop file and for the proof: relative colorimetric with black
+    // point compensation. Without a profile Qt would keep them as raw inks and show pure, unprintable colors.
+    if (image.format() == QImage::Format_CMYK8888) {
+        auto profile = CMYKProfile::fromData(image.colorSpace().iccProfile());
+        if (!profile) profile = CMYK::generic();
+        if (profile) {
+            const int width = image.width();
+            QByteArray inks(qsizetype(width) * image.height() * 4, Qt::Uninitialized);
+            for (int y = 0; y < image.height(); ++y)
+                std::copy_n(reinterpret_cast<const char *>(image.constScanLine(y)), qsizetype(width) * 4, inks.data() + qsizetype(y) * width * 4);
+            const int perMeterX = image.dotsPerMeterX(), perMeterY = image.dotsPerMeterY();
+            if (QImage converted = CMYK::fromInks(inks, image.size(), *profile); !converted.isNull()) {
+                converted.setDotsPerMeterX(perMeterX); converted.setDotsPerMeterY(perMeterY);
+                converted.setColorSpace(QColorSpace::SRgb);
+                if (cmykProfile) *cmykProfile = profile->data;
+                return converted;
+            }
+        }
+        image = image.convertToFormat(QImage::Format_RGB32);
+        image.setColorSpace(QColorSpace::SRgb);
+        return image;
     }
     if (image.colorSpace().isValid()) image.convertToColorSpace(QColorSpace::SRgb); else image.setColorSpace(QColorSpace::SRgb);
     return image;

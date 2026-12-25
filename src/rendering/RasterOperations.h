@@ -5,7 +5,10 @@
 
 #include <QColor>
 #include <QImage>
+#include <functional>
 #include <QPoint>
+#include <QRectF>
+#include <QVector>
 #include <QJsonObject>
 
 #include <optional>
@@ -106,16 +109,27 @@ public:
                         const QPointF &origin = {}, double unitsPerPixel = 1);
     static QImage gaussianBlur(const QImage &image, double radius);
     static QImage featherMask(const QImage &mask, double amount);
-    static QImage motionBlur(const QImage &image, double angleDegrees, double distance);
+    // `carryEdges`: past the picture its edge pixels carry on, instead of nothing (an adjustment layer at the canvas's edge).
+    // `origin`: the document position of the image's first pixel, which the streak's steps are counted from.
+    static QImage motionBlur(const QImage &image, double angleDegrees, double distance, bool carryEdges = false, QPoint origin = {});
+    // `blur` run on the picture extended by `room` pixels of its edge on every side, then cut out again: how an adjustment
+    // layer's blur meets the canvas's edge (mac 3ceab24).
+    static QImage pastEdges(const QImage &image, int room, const std::function<QImage(const QImage &)> &blur);
     static QImage blackWhite(const QImage &image, const float *weights, bool tint, double tintHue, double tintSaturation);
     static QImage colorBalance(const QImage &image, const float *shadows, const float *midtones, const float *highlights, bool preserveLuminosity);
     static QImage vignette(const QImage &image, double amount, const QColor &color,
                            double midpoint = 50.0, double roundness = 100.0, double feather = 60.0,
                            double highlights = 25.0, const std::optional<QRectF> &canvasFrame = std::nullopt);
-    static QImage bloomGlow(const QImage &image, double amount, double radius);
+    // `threshold` (0-100): only what is brighter casts a glow (mac 5a76799); 0 for all of it.
+    static QImage bloomGlow(const QImage &image, double amount, double radius, double threshold = 0);
+    // Adds the light of `source` (blurred by `sigma` at a fraction of its size) to `image`'s 8-bit pixels, within their alpha
+    // (mac PixelFilter.addGlow): Scanlines' and Retro Print's glow.
+    static void addGlow(QImage &image, const QImage &source, double sigma, double amount);
     static QImage tonalContrast(const QImage &image, double amount, double radius,
                                 double shadows = 40.0, double midtones = 60.0, double highlights = 30.0);
-    static std::optional<QImage> contentAwareFill(const QImage &image, const QImage &coverage);
+    // `exclusions`: boxes in the image's unit square the fill doesn't copy from (mac cffb497 Exclude Areas).
+    static std::optional<QImage> contentAwareFill(const QImage &image, const QImage &coverage, quint32 seed = 0,
+                                                  const QVector<QRectF> &exclusions = {});
     static std::optional<QImage> spotHeal(const QImage &image, const QImage &coverage,
                                           double opacity, int mode, quint32 seed);
     static QImage cameraRaw(const QImage &image, const CameraRawSettings &settings,

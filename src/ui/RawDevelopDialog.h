@@ -12,6 +12,7 @@
 #include <QFutureWatcher>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 namespace compositor {
 
@@ -45,6 +46,9 @@ private slots:
 private:
     void schedulePreviewUpdate();
     void startNextPreviewJob();
+    // Most files are imported as they come: the full frame at the settings first shown is developed while the person
+    // looks at the preview, for Import to find ready (mac RawImporter.Queue.prepare).
+    void prepareFullFrame();
 
     QString filePath_;
     RawDevelopSettings settings_;
@@ -73,6 +77,8 @@ private:
     QFutureWatcher<QImage> *importWatcher_ = nullptr;
 
     std::shared_ptr<std::atomic<bool>> cancelToken_;
+    struct Prepared { RawDevelopSettings settings; std::shared_ptr<std::atomic<bool>> cancel; QFuture<QImage> frame; };
+    std::optional<Prepared> prepared_;
     quint64 previewRevision_ = 0;
     quint64 inFlightRevision_ = 0;
     bool previewPending_ = false;

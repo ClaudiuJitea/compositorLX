@@ -40,6 +40,17 @@ public:
     // reduced to fit, keeping its shape), for previews. A null image, with `error` set, when it can't be decoded.
     QImage frame(double seconds, QString *error = nullptr, QSize maximum = {});
 
+    // Reading the frames in order, for an export: `startReading` goes to the first, `nextTime` says when the next one is
+    // shown, in seconds from the track's start (nothing after the last), `readNext` moves on to it, and `currentImage` is the
+    // one moved to, full size. `readError` says what stopped it early, if anything did.
+    void startReading();
+    [[nodiscard]] std::optional<double> nextTime();
+    bool readNext();
+    [[nodiscard]] QImage currentImage();
+    [[nodiscard]] QString readError() const { return readError_; }
+    // Where the video track starts in the file, in seconds, for lining its sound up with it.
+    [[nodiscard]] double startTime() const;
+
     // Where the last frame `frame` returned starts, in seconds from the track's start.
     [[nodiscard]] double lastFrameTime() const { return lastFrameTime_; }
 
@@ -53,6 +64,7 @@ private:
     std::unique_ptr<Private> d_;
     Info info_;
     double lastFrameTime_ = 0;
+    QString readError_;
 };
 
 // Where a movie layer's movie is (mac MovieLink.bookmark). macOS stores a security-scoped bookmark; it's read here for

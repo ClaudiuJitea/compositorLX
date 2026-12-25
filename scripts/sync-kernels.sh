@@ -11,13 +11,13 @@ src="$mac/Compositor/Rendering"
 dst="$here/../vendor/compositor-rendering"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 drift=0
-for f in "$src"/*Pixels.[ch] "$src"/ContentFill.[ch]; do
+for f in "$src"/*Pixels.[ch] "$src"/EdgeFill.[ch] "$src"/MeshRaster.c "$src"/CameraRawKernels.h; do
   [ -f "$f" ] || continue
   b="$(basename "$f")"
   cp "$f" "$tmp/$b"
   case "$b" in
+    CameraRawKernels.h|*.c) python3 "$here/port-kernel.py" "$tmp/$b" ;;
     *.h) python3 "$here/wrap-extern-c.py" "$tmp/$b" ;;
-    *.c) python3 "$here/port-kernel.py" "$tmp/$b" ;;
   esac
   if [ ! -f "$dst/$b" ]; then echo "MISSING  $b"; drift=1
   elif ! diff -q "$tmp/$b" "$dst/$b" >/dev/null; then echo "DRIFT    $b ($(diff "$tmp/$b" "$dst/$b" | grep -c '^[<>]') lines)"; drift=1

@@ -128,7 +128,7 @@ public:
         const qreal zoom = canvas ? canvas->zoom() : 1.0;
         const double lineHeight = std::max(1.0, document()->firstBlock().blockFormat().lineHeight());
         // The text measures in the document's (zoomed) pixels; the padding is in layer pixels.
-        const double width = (document()->idealWidth() + std::max(1, document()->defaultFont().pixelSize()) * 0.1) / zoom + 2 * kTextPadding;
+        const double width = (document()->idealWidth() + std::max(1.0, fontSize * zoom) * 0.1) / zoom + 2 * kTextPadding;
         const double height = std::max(document()->size().height() / zoom, lineHeight / zoom) + 2 * kTextPadding;
         const QSizeF size(std::max(16.0,std::ceil(width))*scaleX_, std::max(16.0,std::ceil(height))*scaleY_);
         QTransform orientation; orientation.rotate(rotation_); orientation.scale(flipX_?-1:1,flipY_?-1:1);

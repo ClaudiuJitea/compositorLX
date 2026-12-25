@@ -7,6 +7,7 @@
 #include <QPainterPath>
 #include <QTransform>
 #include <algorithm>
+#include <cmath>
 #include <functional>
 
 namespace compositor {
@@ -300,6 +301,38 @@ public:
             for (int row = 0; row < 4; ++row) for (int column = 0; column < 4; ++column)
                 if ((row + column) % 2 == 0) p.drawRect(QRectF(7 + column * 2.5, 7 + row * 2.5, 2.5, 2.5));
             p.restore();
+            break;
+        }
+        case 56: { // Warp: concentric arcs and spokes, a square grip at each corner (mac WarpIcon, its 20 x 16 grid)
+            p.save(); p.translate(2, 4);
+            const QPointF center(10, 21); const double spread = M_PI / 7;
+            const auto at = [&](double radius, double angle) { return QPointF(center.x() + radius * std::sin(angle), center.y() - radius * std::cos(angle)); };
+            p.setPen(QPen(ink, 1));
+            for (int i = 0; i < 4; ++i) {
+                const double radius = 19 - 10 * i / 3.0, angle = (2 * i / 3.0 - 1) * spread;
+                QPainterPath arc; arc.moveTo(at(radius, -spread));
+                for (int step = 1; step <= 12; ++step) arc.lineTo(at(radius, -spread + 2 * spread * step / 12));
+                p.drawPath(arc); p.drawLine(at(19, angle), at(9, angle));
+                if (i == 0 || i == 3) for (const double r : {19.0, 9.0}) p.fillRect(QRectF(at(r, angle) - QPointF(1.25, 1.25), QSizeF(2.5, 2.5)), ink);
+            }
+            p.restore(); break;
+        }
+        case 58: { // Presets (mac square.stack)
+            p.drawRoundedRect(QRectF(5, 10, 14, 10), 2, 2); p.drawLine(QPointF(6.5, 7.2), QPointF(17.5, 7.2)); p.drawLine(QPointF(8, 4.5), QPointF(16, 4.5)); break;
+        }
+        case 59: { // Rename (mac pencil)
+            p.save(); p.translate(12, 12); p.rotate(45);
+            p.drawRect(QRectF(-2, -9, 4, 13)); QPainterPath tip; tip.moveTo(-2, 4); tip.lineTo(0, 8.5); tip.lineTo(2, 4); p.drawPath(tip);
+            p.drawLine(QPointF(-2, -6), QPointF(2, -6)); p.restore(); break;
+        }
+        case 57: { // Reset (mac arrow.counterclockwise)
+            p.drawArc(QRectF(5, 5.5, 14, 14), 130 * 16, 310 * 16);
+            QPainterPath head; head.moveTo(8.6, 3.2); head.lineTo(7.2, 7.4); head.lineTo(11.4, 8.4); p.drawPath(head); break;
+        }
+        case 54: case 55: { // Shown, Hidden (mac eye, eye.slash)
+            QPainterPath lid; lid.moveTo(3, 12); lid.cubicTo(6, 6.6, 18, 6.6, 21, 12); lid.cubicTo(18, 17.4, 6, 17.4, 3, 12);
+            p.drawPath(lid); p.setBrush(ink); p.drawEllipse(QPointF(12, 12), 2.3, 2.3); p.setBrush(Qt::NoBrush);
+            if (kind == 55) p.drawLine(QPointF(4.5, 19), QPointF(19.5, 5));
             break;
         }
         case 52: case 53: { // Sound on, sound off (mac speaker.wave.2.fill, speaker.slash.fill)

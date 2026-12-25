@@ -225,12 +225,12 @@ private slots:
         QVERIFY(session.insertImage(solid(10, 10, Qt::red), "Plain"));
         const QString url = dir.filePath("Plain.comp");
         ProjectWriter::save(*session.document(), url);
-        // 1.9.3's range: 1–24 (mac bae2e81).
-        for (int version = 1; version <= 24; ++version) {
+        // 2.2.1's range: 1–25 (mac 5a76799).
+        for (int version = 1; version <= 25; ++version) {
             rewriteVersion(url, version);
             try { ProjectReader::load(url); } catch (const ProjectError &e) { QFAIL(qPrintable(QStringLiteral("version %1: %2").arg(version).arg(e.message()))); }
         }
-        rewriteVersion(url, 25);
+        rewriteVersion(url, 26);
         QVERIFY_THROWS_EXCEPTION(ProjectError, ProjectReader::load(url));
     }
 
@@ -679,7 +679,7 @@ private slots:
         auto *ratio = window.findChild<QComboBox *>("cropRatio");
         QVERIFY(ratio);
         QStringList items; for (int i = 0; i < ratio->count(); ++i) items << (ratio->itemText(i).isEmpty() ? QStringLiteral("—") : ratio->itemText(i));
-        QCOMPARE(items, (QStringList{"Free", "Canvas", "—", "1:1", "—", "4:3", "16:9", "2.39:1", "—", "3:4", "9:16", "—", "Custom…"}));
+        QCOMPARE(items, (QStringList{"Free", "Canvas", "Perspective", "—", "1:1", "—", "4:3", "16:9", "2.39:1", "—", "3:4", "9:16", "—", "Custom…"}));
         ratio->setCurrentIndex(ratio->findData("Canvas")); QCOMPARE(canvas->cropRatio(), 1.5);
         ratio->setCurrentIndex(ratio->findData("Free")); QCOMPARE(canvas->cropRatio(), 0.0);
         ratio->setCurrentIndex(ratio->findData("2.39:1")); QCOMPARE(canvas->cropRatio(), 2.39);

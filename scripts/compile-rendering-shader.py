@@ -18,7 +18,8 @@ import tempfile
 # Order is the wire format: append new operations, never reorder.
 OPERATIONS = [
     ('Source', []),
-    ('Copy', []),
+    # With a source size, the input's pixel at xy + d, its edge pixels carried on past it: extends a picture, and cuts it out again.
+    ('Copy', ['dx', 'dy', 'sourceWidth', 'sourceHeight']),
     ('Invert', []),
     ('Exposure', ['multiplier', 'offset', 'inverseGamma', 'linear']),
     ('Lookup', []),
@@ -26,9 +27,12 @@ OPERATIONS = [
     ('BoxBlur', ['radius', 'axis', 'span']),
     ('Gaussian', ['reach', 'axis', 'clear']),
     ('Mask', ['useAlpha', 'factor']),
-    ('Bloom', ['amount', 'deep']),
+    # `stage` 0 screens the auxiliary blur over the picture. With a threshold (macOS PixelFilter.bloom): 1 the lights, 2
+    # their coverage, 3 the picture outside the blurred coverage, 4 plus the blurred lights, 5 mixed over the picture.
+    ('Bloom', ['amount', 'deep', 'stage', 'cutoff', 'gain']),
     # `origin`: the document position of the input's first pixel along the streak, as the CPU shears by absolute steps.
-    ('MotionBlur', ['horizontal', 'slope', 'reach', 'origin']),
+    # `carry`: past the picture its edge pixels carry on, instead of nothing.
+    ('MotionBlur', ['horizontal', 'slope', 'reach', 'origin', 'carry']),
     ('ProgressiveMix', ['startX', 'startY', 'deltaX', 'deltaY', 'radial', 'low', 'high', 'strongest', 'level']),
     ('Composite', ['mode', 'opacity']),
     ('Transform', ['m11', 'm21', 'dx', 'm12', 'm22', 'dy', 'sourceWidth', 'sourceHeight', 'smooth', 'opacity']),

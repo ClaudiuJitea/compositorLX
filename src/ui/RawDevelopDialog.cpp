@@ -141,6 +141,7 @@ RawDevelopDialog::~RawDevelopDialog()
     if (cancelToken_) {
         cancelToken_->store(true);
     }
+    if (prepared_) prepared_->cancel->store(true);
     if (debounceTimer_) {
         debounceTimer_->stop();
     }
@@ -156,6 +157,7 @@ RawDevelopDialog::~RawDevelopDialog()
             importWatcher_->waitForFinished();
         }
     }
+    RawImporter::release(filePath_);
 }
 
 bool RawDevelopDialog::isPreviewRunning() const
@@ -194,9 +196,10 @@ void RawDevelopDialog::onResetClicked()
 {
     settings_.reset();
     updating_ = true;
-    if(noiseSpin_)noiseSpin_->setValue(0);
-    if(highlightBox_){const QSignalBlocker block(highlightBox_);highlightBox_->setChecked(false);}
-    if(lensBox_){const QSignalBlocker block(lensBox_);lensBox_->setChecked(false);}
+    noiseSpin_->setValue(settings_.noiseReduction);
+    noiseSlider_->setValue(qRound(settings_.noiseReduction * 100));
+    if(highlightBox_){const QSignalBlocker block(highlightBox_);highlightBox_->setChecked(settings_.highlightRecovery);}
+    if(lensBox_){const QSignalBlocker block(lensBox_);lensBox_->setChecked(settings_.lensCorrection);}
     exposureSpin_->setValue(settings_.exposure);
     exposureSlider_->setValue(static_cast<int>(settings_.exposure * 100));
     tempSpin_->setValue(settings_.temperature);
@@ -232,6 +235,8 @@ void RawDevelopDialog::onImportClicked()
     const RawDevelopSettings devSettings = settings_;
     auto token = cancelToken_;
 
+    if (prepared_ && prepared_->settings == devSettings) { importWatcher_->setFuture(prepared_->frame); return; }
+    if (prepared_) prepared_->cancel->store(true);
     importWatcher_->setFuture(QtConcurrent::run([path, devSettings, token]() -> QImage {
         return RawImporter::develop(path, devSettings, 0, token.get());
     }));
@@ -284,9 +289,18 @@ void RawDevelopDialog::onPreviewFinished()
         }
     }
 
-    if (previewPending_ || inFlightRevision_ != previewRevision_) {
-        startNextPreviewJob();
-    }
+    if (previewPending_ || inFlightRevision_ != previewRevision_) startNextPreviewJob();
+    else if (previewRevision_ == 0) prepareFullFrame();
+}
+
+void RawDevelopDialog::prepareFullFrame()
+{
+    int width = 0, height = 0;
+    if (prepared_ || isImportRunning() || !RawImporter::pixelSize(filePath_, width, height) || !RawImporter::canPrepare(qint64(width) * height)) return;
+    auto cancel = std::make_shared<std::atomic<bool>>(false);
+    prepared_ = Prepared{settings_, cancel, QtConcurrent::run([path = filePath_, settings = settings_, cancel] {
+        return RawImporter::develop(path, settings, 0, cancel.get());
+    })};
 }
 
 void RawDevelopDialog::onImportFinished()
@@ -303,6 +317,7 @@ void RawDevelopDialog::done(int r)
     isClosed_ = true;
     if (r != QDialog::Accepted && cancelToken_) {
         cancelToken_->store(true);
+        if (prepared_) prepared_->cancel->store(true);
     }
     if (debounceTimer_) {
         debounceTimer_->stop();

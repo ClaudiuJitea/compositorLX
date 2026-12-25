@@ -116,21 +116,56 @@ QImage cube(const QImage &image, const float *values, int grid, int clipping) {
         return graph.execute(graph.pass(GpuOp::Cube, in, lut, p, 1), tile.format());
     });
 }
-QImage bloom(const QImage &image, double amount, double radius, bool deep) {
+int appendThresholdBloom(GpuGraph &graph, int input, double amount, double radius, double threshold, bool deep, unsigned quantization) {
+    const QSize size = graph.nodes()[size_t(input)].size;
+    const int pad = int(std::ceil(radius * 3)) + 2;
+    // Room of clear pixels around the picture, and later the picture cut out of it again.
+    const auto shifted = [&](int from, QSize source, int by, QSize to, unsigned precision) {
+        using T = GpuParam::Transform;
+        GpuParameters t{};
+        t[T::m11] = t[T::m22] = t[T::opacity] = 1;
+        t[T::dx] = t[T::dy] = float(by);
+        t[T::sourceWidth] = float(source.width());
+        t[T::sourceHeight] = float(source.height());
+        return graph.pass(GpuOp::Transform, from, -1, t, precision, to);
+    };
+    const QSize wide(size.width() + 2 * pad, size.height() + 2 * pad);
+    const int picture = shifted(input, size, -pad, wide, graph.nodes()[size_t(input)].quantization);
+    using B = GpuParam::Bloom;
+    GpuParameters p{};
+    p[B::deep] = deep ? 1 : 0;
+    p[B::amount] = float(std::clamp(amount, 0., 100.) / 50);
+    p[B::cutoff] = float(std::min(.999, std::clamp(threshold, 0., 100.) / 100));
+    p[B::gain] = float(1 / std::min(.1, 1 - double(p[B::cutoff])));
+    const auto stage = [&](int number, int from, int auxiliary) {
+        p[B::stage] = float(number);
+        return graph.pass(GpuOp::Bloom, from, auxiliary, p);
+    };
+    const int coverage = graph.gaussian(stage(2, picture, -1), radius);
+    const int kept = stage(3, picture, coverage);
+    const int lights = graph.gaussian(stage(1, picture, -1), radius);
+    return shifted(stage(5, picture, stage(4, kept, lights)), wide, pad, size, quantization);
+}
+QImage bloom(const QImage &image, double amount, double radius, bool deep, double threshold) {
     if (!std::isfinite(amount) || amount <= 0 || !std::isfinite(radius) || radius <= 0 ||
         !GpuRenderer::shouldAttempt(image.size(), 32))
         return {};
-    radius = std::clamp(radius, 1., 150.);
+    radius = std::clamp(radius, .1, 150.);
     GpuParameters p{};
     p[GpuParam::Bloom::amount] = float(std::clamp(amount, 0., 100.) / 50);
     p[GpuParam::Bloom::deep] = deep ? 1 : 0;
+    if (threshold > 0)
+        return runLocal(image, int(std::ceil(radius * 3)) + 6, [&](const QImage &tile) {
+            GpuGraph graph;
+            return graph.execute(appendThresholdBloom(graph, graph.source(tile), amount, radius, threshold, deep, deep ? 0 : 1), tile.format());
+        });
     return runLocal(image, int(std::ceil(radius * 3)) + 6, [&](const QImage &tile) {
         GpuGraph graph;
         int in = graph.source(tile), blur = graph.gaussian(in, radius, !deep);
         return graph.execute(graph.pass(GpuOp::Bloom, in, blur, p, deep ? 0 : 1), tile.format());
     });
 }
-int appendMotion(GpuGraph &graph, int input, double angle, double distance, unsigned quantization, QPoint origin) {
+int appendMotion(GpuGraph &graph, int input, double angle, double distance, unsigned quantization, QPoint origin, bool carryEdges) {
     if (!std::isfinite(angle) || !std::isfinite(distance) || distance <= 0)
         return input;
     const double radians = std::clamp(angle, -90., 90.) * M_PI / 180, dx = std::cos(radians), dy = -std::sin(radians);
@@ -141,14 +176,30 @@ int appendMotion(GpuGraph &graph, int input, double angle, double distance, unsi
     p[GpuParam::MotionBlur::slope] = float((horizontal ? dy : dx) / major);
     p[GpuParam::MotionBlur::reach] = float(std::lround(std::clamp(distance, 1., 2000.) * std::abs(major) / 2));
     p[GpuParam::MotionBlur::origin] = float(horizontal ? origin.x() : origin.y());
+    p[GpuParam::MotionBlur::carry] = carryEdges ? 1 : 0;
     return graph.pass(GpuOp::MotionBlur, input, -1, p, quantization);
 }
-QImage motion(const QImage &image, double angle, double distance) {
+int appendExtended(GpuGraph &graph, int input, int room, unsigned quantization, const std::function<int(int)> &blur) {
+    if (input < 0)
+        return -1;
+    const QSize size = graph.nodes()[size_t(input)].size, wide(size.width() + 2 * room, size.height() + 2 * room);
+    const auto moved = [&](int from, QSize source, int by, QSize to) {
+        using C = GpuParam::Copy;
+        GpuParameters p{};
+        p[C::dx] = p[C::dy] = float(by);
+        p[C::sourceWidth] = float(source.width());
+        p[C::sourceHeight] = float(source.height());
+        return graph.pass(GpuOp::Copy, from, -1, p, quantization, to);
+    };
+    const int blurred = blur(moved(input, size, -room, wide));
+    return blurred < 0 ? -1 : moved(blurred, wide, room, size);
+}
+QImage motion(const QImage &image, double angle, double distance, bool carryEdges, QPoint origin) {
     if (!std::isfinite(angle) || !std::isfinite(distance) || distance <= 0 ||
         !GpuRenderer::shouldAttempt(image.size(), 16))
         return {};
     GpuGraph graph;
-    return graph.execute(appendMotion(graph, graph.source(image), angle, distance, image.depth() <= 32 ? 1 : 0),
+    return graph.execute(appendMotion(graph, graph.source(image), angle, distance, image.depth() <= 32 ? 1 : 0, origin, carryEdges),
                          image.format());
 }
 bool cameraRawLookup(QImage &pixels, const float *table, int grid, RenderBackend backend) {
@@ -358,7 +409,7 @@ int appendRgbSplit(GpuGraph &graph, int input, const RgbSplitSettings &s, unsign
         GpuParameters first{};
         first[S::blur] = s.blur;
         first[S::directionX] = std::cos(radians);
-        first[S::directionY] = std::sin(radians);
+        first[S::directionY] = -std::sin(radians);
         first[S::centerX] = s.center.x();
         first[S::centerY] = s.center.y();
         first[S::reach] = s.reach;
@@ -372,7 +423,7 @@ int appendRgbSplit(GpuGraph &graph, int input, const RgbSplitSettings &s, unsign
         GpuParameters second{};
         second[T::distance] = s.distance;
         second[T::directionX] = std::cos(radians);
-        second[T::directionY] = std::sin(radians);
+        second[T::directionY] = -std::sin(radians);
         second[T::centerX] = s.center.x();
         second[T::centerY] = s.center.y();
         second[T::reach] = s.reach;
@@ -386,7 +437,7 @@ int appendRgbSplit(GpuGraph &graph, int input, const RgbSplitSettings &s, unsign
     p[P::distance] = s.distance;
     p[P::blur] = s.blur;
     p[P::directionX] = std::cos(radians);
-    p[P::directionY] = std::sin(radians);
+    p[P::directionY] = -std::sin(radians);
     p[P::centerX] = s.center.x();
     p[P::centerY] = s.center.y();
     p[P::reach] = s.reach;

@@ -73,6 +73,12 @@ private:
     // The movie for this layer, opened when first needed; nullptr when it can't be found or read.
     std::shared_ptr<MovieDecoder> source(QString *error = nullptr);
     void releaseSource();
+    // Opens the selected layer's movie off the GUI thread and decodes the frame Play would start from, so pressing it only
+    // has to go (mac 051a6e2).
+    void cue();
+    void takeCued(bool wait);
+    void prepareSound();
+    void startSound(double seconds);
     [[nodiscard]] const Layer *layer() const;
 
     EditorSession &session_;
@@ -87,6 +93,8 @@ private:
     QUuid layerId_;
     MovieLink link_;
     std::shared_ptr<MovieDecoder> decoder_;
+    QFutureWatcher<std::shared_ptr<MovieDecoder>> cueing_;
+    QString cuePath_;   // what was last cued, opened or not
     QString decoderPath_;
     std::optional<Request> pending_;
     std::optional<double> requested_;

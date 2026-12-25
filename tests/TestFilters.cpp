@@ -163,8 +163,9 @@ static QImage halfWhite()
 void TestFilters::gaussianBlurSoftensAHardEdgeAndSpreadsPastTheLayerEdgeAsOneUndoStep()
 {
     EditorSession session;
-    session.createDocument(40, 20);
+    session.createDocument(120, 100);   // room on every side: at the canvas's edge a blur doesn't grow the layer
     QVERIFY(session.insertImage(halfWhite(), QStringLiteral("Half")));
+    const QPointF origin = session.activeLayer()->transform.origin;
     const int count = session.history().undoCount();
     QVERIFY(session.applyGaussianBlur(3));
     QCOMPARE(session.history().undoCount(), count + 1);
@@ -172,7 +173,7 @@ void TestFilters::gaussianBlurSoftensAHardEdgeAndSpreadsPastTheLayerEdgeAsOneUnd
     QVERIFY(layer);
     // The blur is not clamped at the layer's edge: the layer is given room, the blur spreads into it and whatever stays
     // empty is cut away again (mac Filters.swift growForBlur / PixelFilter.trimmed).
-    QVERIFY2(layer->transform.origin.x() < 0 && layer->transform.origin.y() < 0, "the layer grew on every side");
+    QVERIFY2(layer->transform.origin.x() < origin.x() && layer->transform.origin.y() < origin.y(), "the layer grew on every side");
     QVERIFY2(layer->image.height() > 20, "the blur spread past the layer's edge");
     QVERIFY2(layer->image.width() < 40, "and the half that stayed empty was trimmed away");
     QCOMPARE(layer->image.size(), QSize(qRound(layer->transform.size.width()), qRound(layer->transform.size.height())));
@@ -188,13 +189,13 @@ void TestFilters::gaussianBlurSoftensAHardEdgeAndSpreadsPastTheLayerEdgeAsOneUnd
     QVERIFY2(alphaAt(layer->image, layer->image.width() - 1, middleY) < 20, "and it fades out on the far side");
     session.undo();
     QCOMPARE(session.activeLayer()->image, halfWhite());
-    QCOMPARE(session.activeLayer()->transform.origin, QPointF(0, 0));
+    QCOMPARE(session.activeLayer()->transform.origin, origin);
 }
 
 void TestFilters::blurPreviewRollbackIsExactAndABiggerBlurGrowsTheLayerMore()
 {
     EditorSession session;
-    session.createDocument(40, 20);
+    session.createDocument(120, 100);
     QVERIFY(session.insertImage(halfWhite(), QStringLiteral("Half")));
     const Document before = *session.document();
     const Layer original = *session.activeLayer();
@@ -215,15 +216,16 @@ void TestFilters::blurPreviewRollbackIsExactAndABiggerBlurGrowsTheLayerMore()
 void TestFilters::motionBlurGrowsTheLayerAndTrimsItBack()
 {
     EditorSession session;
-    session.createDocument(40, 20);
+    session.createDocument(120, 100);
     QImage dot = blank(40, 20);
     fillRect(dot, QRect(0, 8, 4, 4), Qt::white);
     QVERIFY(session.insertImage(dot, QStringLiteral("Dot")));
+    const QPointF origin = session.activeLayer()->transform.origin;
     const int count = session.history().undoCount();
     QVERIFY(session.applyMotionBlur(0, 30));
     QCOMPARE(session.history().undoCount(), count + 1);
     const Layer *layer = session.activeLayer();
-    QVERIFY2(layer->transform.origin.x() < 0, "a horizontal streak spreads past the layer's left edge");
+    QVERIFY2(layer->transform.origin.x() < origin.x(), "a horizontal streak spreads past the layer's left edge");
     QVERIFY2(layer->image.width() > 4 + 10 && layer->image.width() < 40, "the streak is about its own length, the empty rest trimmed");
     QVERIFY2(layer->image.height() < 20, "the empty rows above and below were trimmed");
     QCOMPARE(layer->image.size(), QSize(qRound(layer->transform.size.width()), qRound(layer->transform.size.height())));
@@ -1183,7 +1185,7 @@ void TestFilters::guidedUprightDrawsLinesAndReadoutFollowsThePointer()
     dialog.probeMove(QPointF(3.5, 3.5), false);
     QCOMPARE(dialog.readoutText(), QStringLiteral("R 220   G 30   B 30"));
     dialog.probeMove(QPointF(-3, 3), false);
-    QVERIFY(dialog.readoutText().contains(QStringLiteral("—")));
+    QVERIFY(dialog.readoutText().isEmpty());
 }
 
 void TestFilters::colorTracksRunFromTheCoolOrMutedEndToTheWarmOrStrongEnd()

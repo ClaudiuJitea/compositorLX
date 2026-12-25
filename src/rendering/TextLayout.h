@@ -25,15 +25,21 @@ inline constexpr double kTextPadding = 12.0;
 [[nodiscard]] inline double textLineHeight(double fontSize, double leading) { return leading > 0.0 ? leading : fontSize * 1.2; }
 [[nodiscard]] inline double textLineHeight(const TextStyle &style) { return textLineHeight(style.fontSize, style.leading); }
 
+// Qt sets type in whole pixels only. A style with a fraction (13.5) is laid out this many times larger, at the next whole
+// size, and measured and drawn that much smaller, so it comes out at exactly its size.
+[[nodiscard]] inline double textLayoutUnit(double fontSize)
+{
+    const double whole = std::ceil(fontSize - 1e-6);
+    return fontSize >= 1.0 && whole - fontSize > 1e-6 ? whole / fontSize : 1.0;
+}
+
 // `leading` here is the line height to use (0 keeps the font's own): every line is exactly that tall, so lines close
 // up, and eventually overlap, as it comes down, the way Photoshop's do.
 inline void formatTextDocument(QTextDocument &document, const QFont &font, const QColor &color, int alignment, bool wrap, double tracking = 0.0, double leading = 0.0)
 {
     document.setDocumentMargin(0);
     QFont styledFont = font;
-    if (tracking != 0.0) {
-        styledFont.setLetterSpacing(QFont::AbsoluteSpacing, tracking);
-    }
+    setTextTracking(styledFont, tracking);
     document.setDefaultFont(styledFont);
     QTextOption option = document.defaultTextOption();
     option.setWrapMode(wrap ? QTextOption::WrapAtWordBoundaryOrAnywhere : QTextOption::NoWrap);
@@ -41,10 +47,6 @@ inline void formatTextDocument(QTextDocument &document, const QFont &font, const
     document.setDefaultTextOption(option);
     QTextCursor cursor(&document); cursor.select(QTextCursor::Document);
     QTextCharFormat style; style.setFont(styledFont); style.setForeground(color);
-    if (tracking != 0.0) {
-        style.setFontLetterSpacingType(QFont::AbsoluteSpacing);
-        style.setFontLetterSpacing(tracking);
-    }
     cursor.mergeCharFormat(style);
     QTextBlockFormat block;
     block.setAlignment(option.alignment());
@@ -123,11 +125,11 @@ inline void applyTextRuns(QTextDocument &document, const TextStyle &style)
 
 // What a point-text box measures: the text plus its padding, with a caret's worth of width so an empty line still has
 // somewhere to type (macOS EditorSession.textBoxSize). `document` must already be formatted.
-inline QSize pointTextBoxSize(QTextDocument &document, double fontSize, double lineHeight)
+inline QSize pointTextBoxSize(QTextDocument &document, double fontSize, double lineHeight, double unit = 1.0)
 {
     document.setTextWidth(-1);
-    const double width = std::ceil(document.idealWidth() + kTextPadding * 2 + fontSize * 0.1);
-    const double height = std::ceil(std::max(document.size().height(), lineHeight) + kTextPadding * 2);
+    const double width = std::ceil(document.idealWidth() / unit + kTextPadding * 2 + fontSize * 0.1);
+    const double height = std::ceil(std::max(document.size().height() / unit, lineHeight) + kTextPadding * 2);
     return QSize(int(std::max(16.0, width)), int(std::max(16.0, height)));
 }
 
@@ -166,22 +168,24 @@ inline QSize pointTextBoxSize(QTextDocument &document, double fontSize, double l
 
 // Draws the formatted document into a transparent image of `size`, text padded by kTextPadding. Lines that do not fit the
 // box's height are not drawn, as a text container drops them.
+// `lineHeight` is in layer pixels; the document is laid out `unit` times larger (textLayoutUnit).
 // `scale` draws the same letters `scale` times as many pixels across (for a distortion that enlarges them).
-inline QImage drawTextBox(QTextDocument &document, const QSize &size, double lineHeight, double scale = 1.0)
+inline QImage drawTextBox(QTextDocument &document, const QSize &size, double lineHeight, double scale = 1.0, double unit = 1.0)
 {
     const QSize pixels = scale == 1.0 ? size : QSize(int(std::ceil(size.width() * scale)), int(std::ceil(size.height() * scale)));
     if (size.width() < 1 || size.height() < 1 || pixels.width() > 30000 || pixels.height() > 30000
         || qint64(pixels.width()) * pixels.height() > DocumentLimits::maxSurfacePixels) return {};
-    document.setTextWidth(std::max(1.0, size.width() - 2 * kTextPadding));
-    const double shift = baselineShift(document, lineHeight);
+    document.setTextWidth(std::max(1.0, size.width() - 2 * kTextPadding) * unit);
+    const double shift = baselineShift(document, lineHeight * unit) / unit;
     QImage image(pixels, QImage::Format_RGBA8888_Premultiplied); image.fill(Qt::transparent);
     QPainter painter(&image);
     if (scale != 1.0) { painter.setRenderHint(QPainter::Antialiasing); painter.setRenderHint(QPainter::TextAntialiasing); painter.scale(scale, scale); }
     painter.translate(kTextPadding, kTextPadding + shift);
+    if (unit != 1.0) { painter.setRenderHint(QPainter::Antialiasing); painter.setRenderHint(QPainter::TextAntialiasing); painter.scale(1 / unit, 1 / unit); }
     const double room = std::max(0.0, size.height() - 2 * kTextPadding);
     const int lines = std::max(1, int(std::floor(room / std::max(1.0, lineHeight) + 1e-6)));
     const double top = -(kTextPadding + shift);
-    document.drawContents(&painter, QRectF(-kTextPadding, top, size.width(), lines * lineHeight + std::max(0.0, shift) - top));
+    document.drawContents(&painter, QRectF(-kTextPadding * unit, top * unit, size.width() * unit, (lines * lineHeight + std::max(0.0, shift) - top) * unit));
     return image;
 }
 
@@ -201,20 +205,28 @@ inline QImage renderText(const QString &text, const QSize &box, const QFont &fon
     return drawTextDocument(document, box, areaText);
 }
 
-// The font a style's whole text is set in: its face at its size, with its tracking.
+// The font a style's whole text is set in: its face at its size, with its tracking, both textLayoutUnit times larger.
 [[nodiscard]] inline QFont textStyleFont(const TextStyle &style)
 {
-    QFont font = textFontForFace(style.fontName, style.fontSize);
-    if (style.tracking != 0.0) font.setLetterSpacing(QFont::AbsoluteSpacing, style.tracking);
+    const double unit = textLayoutUnit(style.fontSize);
+    QFont font = textFontForFace(style.fontName, style.fontSize * unit);
+    setTextTracking(font, style.tracking * unit);
     return font;
 }
 
+// How far the style's face reaches below its baseline, in layer pixels.
+[[nodiscard]] inline double textStyleDescent(const TextStyle &style)
+{
+    return QFontMetricsF(textStyleFont(style)).descent() / textLayoutUnit(style.fontSize);
+}
+
+// Laid out textLayoutUnit times larger than the style.
 inline void prepareStyledDocument(QTextDocument &document, const TextStyle &style, bool wrap)
 {
     document.setPlainText(style.content);
     formatTextDocument(document, textStyleFont(style), QColor::fromRgbF(style.red, style.green, style.blue),
                        style.alignment == TextAlignment::Center ? 1 : style.alignment == TextAlignment::Right ? 2 : 0,
-                       wrap, style.tracking, textLineHeight(style));
+                       wrap, style.tracking * textLayoutUnit(style.fontSize), textLineHeight(style) * textLayoutUnit(style.fontSize));
     applyTextRuns(document, style);
 }
 
@@ -224,7 +236,7 @@ inline void prepareStyledDocument(QTextDocument &document, const TextStyle &styl
     if (style.boxSize) return QSize(int(std::ceil(style.boxSize->width())), int(std::ceil(style.boxSize->height())));
     QTextDocument document;
     prepareStyledDocument(document, style, false);
-    return pointTextBoxSize(document, style.fontSize, textLineHeight(style));
+    return pointTextBoxSize(document, style.fontSize, textLineHeight(style), textLayoutUnit(style.fontSize));
 }
 
 // The layer raster for a style (macOS EditorSession.textImage): transparent, letters in their own colors and faces,
@@ -233,14 +245,13 @@ inline void prepareStyledDocument(QTextDocument &document, const TextStyle &styl
 {
     QTextDocument document;
     prepareStyledDocument(document, style, style.boxSize.has_value());
-    return drawTextBox(document, styledTextBoxSize(style), textLineHeight(style), scale);
+    return drawTextBox(document, styledTextBoxSize(style), textLineHeight(style), scale, textLayoutUnit(style.fontSize));
 }
 
 // Renders a style with each letter in its own color and face. `font` carries size, weight and slant (its family
 // is the style's base face); tracking and leading come from the style.
 inline QImage renderText(const TextStyle &style, const QSize &box, QFont font, int alignment, bool areaText)
 {
-    if (style.tracking != 0.0) font.setLetterSpacing(QFont::AbsoluteSpacing, style.tracking);
     QTextDocument document; document.setPlainText(style.content);
     formatTextDocument(document, font, QColor::fromRgbF(style.red, style.green, style.blue), alignment, areaText, style.tracking,
                        textLineHeight(font.pixelSize() > 0 ? font.pixelSize() : style.fontSize, style.leading));

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/CameraRaw.h"
 #include "core/EditorSession.h"
 #include "io/ProjectDigest.h"
 #include "io/ProjectWatcher.h"
@@ -41,6 +42,7 @@ class QAction;
 
 namespace compositor {
 
+struct CMYKProfile;
 class GifTimeline;
 class MovieTimeline;
 class CanvasWidget;
@@ -64,6 +66,12 @@ public:
     ~MainWindow() override;
 
     bool openProject(const QString &path);
+    // Rebuilds the menus that list filters from Settings › Filters.
+    void applyFilterMenus();
+    // Copies layers, with what's in their folders, into another open project or a new one, as far from the middle of its
+    // canvas as they were from their own's (mac ProjectWorkspace.copyLayers).
+    bool copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, bool newTab,
+                         const QString &historyName = QString());
     // MCP control (mac 1.9.3): the editor answers `compositor-lx --mcp` on a socket only this user can open. The real
     // app starts it; tests call mcpPerform with a request as the companion sends it ({action, arguments, input?, output?}).
     void startMcpServer();
@@ -75,9 +83,13 @@ public:
     QJsonObject mcpPerform(const QJsonObject &request);
     // Settings: General (Appearance, MCP control and the AI apps to add Compositor to), Shortcuts and Updates.
     void showSettings(int page = 0);
-    bool importImageFiles(const QStringList &paths, const std::optional<QPointF> &center = std::nullopt);
+    // `overrides` develops RAW files with the settings it makes of their as-shot ones, without the Develop dialog; what it
+    // throws goes to the caller. With `error`, what couldn't be imported is said there instead of in a message.
+    using RawOverrides = std::function<RawDevelopSettings(const RawDevelopSettings &asShot, bool supportsLensCorrection)>;
+    bool importImageFiles(const QStringList &paths, const std::optional<QPointF> &center = std::nullopt,
+                          const RawOverrides &overrides = {}, QString *error = nullptr);
     // Dropped or handed-in files: one project at most, opened first, then the images (mac ProjectController.receive).
-    bool receiveFiles(const QStringList &paths, const std::optional<QPointF> &point = std::nullopt);
+    bool receiveFiles(const QStringList &paths);
 
     [[nodiscard]] EditorSession &session() { return session_; }
     [[nodiscard]] const EditorSession &session() const { return session_; }
@@ -151,7 +163,7 @@ public:
     [[nodiscard]] QSpinBox *objectEdgeOffsetField() const { return objectEdgeOffsetField_; }
     [[nodiscard]] QSpinBox *selectionAmountField() const { return selectionAmountField_; }
     [[nodiscard]] QDoubleSpinBox *gradientOpacityField() const { return gradientOpacityField_; }
-    [[nodiscard]] QSpinBox *textSizeField() const { return textSizeField_; }
+    [[nodiscard]] QDoubleSpinBox *textSizeField() const { return textSizeField_; }
     [[nodiscard]] QDoubleSpinBox *textTrackingField() const { return textTrackingField_; }
     [[nodiscard]] QDoubleSpinBox *textLeadingField() const { return textLeadingField_; }
     [[nodiscard]] QSlider *opacitySlider() const { return opacitySlider_; }
@@ -220,9 +232,21 @@ private:
     bool mcpHandling_ = false;
     QToolButton *alignButton_ = nullptr;
     // Destructive filter previews (C1). Large layers render on a worker from a snapshot of the document and only the
-    // newest result is shown; small layers, and the final render when the dialog closes, run synchronously.
+    // newest result is shown; small layers render here. While the dialog is open the filter runs on a copy of the layer no
+    // larger than `limit` pixels a side (mac FilterEdit.previewLimit); once it has closed, on the layer itself, the last
+    // preview staying up until that's done.
+public:
+    static constexpr int previewLimit = 2048;
+    static constexpr int lookupPreviewLimit = 8000;   // Levels and Hue/Saturation (mac LevelsEdit, HueSaturationEdit)
+    static constexpr int fullSizePreview = 0;         // patterns whose spacing must match what OK makes
+private:
     void previewFilter(QWidget *dialog, const QUuid &target, const Layer &original,
-                       std::function<bool(EditorSession &)> apply);
+                       std::function<bool(EditorSession &)> apply, int limit = previewLimit);
+public:
+    // What such a preview filters: `original`, or its reduced copy, kept while the same layer is previewed.
+    Layer previewSource(const Layer &original, int limit);
+private:
+    std::pair<qint64, Layer> previewCopy_;
     void startFilterPreview();
     struct FilterPreviewResult {
         Layer layer;
@@ -233,11 +257,15 @@ private:
         QUuid target;
         std::shared_ptr<Document> snapshot;
         std::function<bool(EditorSession &)> apply;
-        quint64 generation = 0;
+        quint64 generation = 0, epoch = 0;
+        QSize fullSize;   // the layer's own size, when the snapshot holds a smaller copy of it
+        Layer original;
     };
+    static FilterPreviewResult renderFilter(const FilterPreviewRequest &request);
     QFutureWatcher<FilterPreviewResult> *filterPreviewWatcher_ = nullptr;
     std::optional<FilterPreviewRequest> filterPreviewPending_, filterPreviewRunning_;
     quint64 filterPreviewRequested_ = 0, filterPreviewApplied_ = 0, filterPreviewAppliedEpoch_ = 0;
+    bool filterPreviewAppliedReduced_ = false;
     void finishInlineText();
     void createActions();
     void chooseProject();
@@ -249,6 +277,8 @@ private:
     void exportPng(bool jpegDefault = false);
     void exportAsDialog(bool jpegDefault = false);
     void setupCMYK(QMenu *view);
+    // A CMYK file made a new document: its profile is kept and chosen, and the proof follows it.
+    void adoptCMYK(const CMYKProfile &profile);
     void resizeImageDialog();
     void resizeCanvasDialog();
     void keepZoomRecentered();
@@ -276,8 +306,19 @@ private:
     void ditherDialog();
     void lensEffectsDialog();
     void scanlinesDialog();
+    void pixelateDialog();
+    void retroPrintDialog();
+    void contentAwareFillDialog();
+    void lensCorrectionDialog();
+    // Layer › New Adjustment Layer: adds one of `kind` and opens its panel.
+    void addAdjustmentLayer(const QString &kind);
+    QMenu *filterMenu_ = nullptr;
+    // In FilterMenuSettings' two groups and order.
+    QVector<QVector<QAction *>> filterActions_;
     void progressiveBlurDialog();
     void filterLayerDialog(const QString &kind);
+    // Puts a previewed layer back as it was, dropping any preview still being rendered.
+    void restoreFilterLayer(const QUuid &id, const Layer &original);
     void searchCommands();
     int runPortDialog(QDialog &dialog);
     // Runs a color picker over an edit panel, floating, with a click on the canvas sampling the composited color into it
@@ -326,8 +367,6 @@ private:
     void finishPendingCanvasEdits();
     void installTabCloseButton(int index);
     void installInNewTab(EditorSession session, const QString &title);
-    bool copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, bool newTab, const std::optional<QPointF> &point = std::nullopt,
-                         const QString &historyName = QString());
 
     GifTimeline *gifTimeline_ = nullptr;
 
@@ -380,6 +419,8 @@ private:
     QHash<QString, QPointer<QAction>> commandActions_;   // named actions, built at the end of the constructor
     QToolButton *tabOverflow_ = nullptr;
     QSlider *opacitySlider_ = nullptr;
+    QSpinBox *layerOpacityField_ = nullptr;
+    QUuid opacityFieldLayer_;   // the layer the field's value was shown or typed for
     ScrubLabel *xLabel_ = nullptr;
     ScrubLabel *yLabel_ = nullptr;
     ScrubLabel *widthLabel_ = nullptr;
@@ -400,6 +441,11 @@ private:
     ScrubLabel *textTrackingLabel_ = nullptr;
     ScrubLabel *textLeadingLabel_ = nullptr;
     ScrubLabel *layerOpacityLabel_ = nullptr;
+    // What the transform fields showed when last filled, or last applied: X, Y, width, height, rotation. Only a field that
+    // says something else is applied, so passing through one doesn't round the layer to what it shows.
+    [[nodiscard]] std::array<double, 5> transformFieldValues() const;
+    std::array<double, 5> shownTransformFields_{};
+    double shownScale_ = 100;
     QDoubleSpinBox *xField_ = nullptr;
     QDoubleSpinBox *yField_ = nullptr;
     QDoubleSpinBox *widthField_ = nullptr;
@@ -436,7 +482,7 @@ private:
     QSpinBox *objectEdgeOffsetField_ = nullptr;
     QSpinBox *selectionAmountField_ = nullptr;
     QDoubleSpinBox *gradientOpacityField_ = nullptr;
-    QSpinBox *textSizeField_ = nullptr;
+    QDoubleSpinBox *textSizeField_ = nullptr;
     QDoubleSpinBox *textTrackingField_ = nullptr;
     QDoubleSpinBox *textLeadingField_ = nullptr;
     QPushButton *transformApply_ = nullptr;
@@ -468,6 +514,9 @@ private:
     bool colorPickerBackground_ = false;
     std::optional<Document> transformOriginalDocument_;
     bool canvasPendingTransform_ = false;
+    QPushButton *warpButton_ = nullptr;
+    // Swaps the Move bar's controls for Warp's while a mesh is being shaped.
+    std::function<void()> updateMoveBar_;
     std::optional<Layer> gradientOriginal_;
     std::optional<QUuid> gradientTarget_;
     bool gradientMaskTarget_ = false;

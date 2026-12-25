@@ -6,6 +6,7 @@
 
 #include "core/CameraRaw.h"
 #include "core/EditorSession.h"
+#include "io/RawColor.h"
 #include "io/RawImporter.h"
 #include "rendering/RasterOperations.h"
 #include "ui/CameraRawDialog.h"
@@ -87,6 +88,10 @@ private slots:
     void testRawImporterLimitsAndFailureBehavior();
     void testCameraRawDialogPreviewRollbackRevisionLifecycle();
     void testRawDevelopDialogDebounceSerializationAndCancellationLifecycle();
+    void testRawLightAndTint();
+    void testRawToneCurve();
+    void testRawSlidersMoveTheLight();
+    void testRawNoiseReduction();
 };
 
 
@@ -668,7 +673,10 @@ void TestCameraRaw::testRawImporterFixtureLibRawDimensionsAndAsShot()
     QVERIFY(asShot->isAsShot());
     QVERIFY(asShot->temperature >= 2000.0f && asShot->temperature <= 12000.0f);
     QCOMPARE(asShot->asShotTemperature, asShot->temperature);
-    QCOMPARE(asShot->tint, 0.0f);
+    // No white balance in the file: daylight, which is a little greener than a black body.
+    QCOMPARE(asShot->temperature, 6505.0f);
+    QCOMPARE(asShot->tint, 10.0f);
+    QCOMPARE(asShot->asShotTint, asShot->tint);
     QCOMPARE(asShot->exposure, 0.0f);
     QCOMPARE(asShot->boost, 1.0f);
 }
@@ -682,7 +690,7 @@ void TestCameraRaw::testRawImporterFixtureDevelopmentAndPreviewSizing()
     // 1. Full development (limit = 0)
     const QImage full = RawImporter::develop(fixturePath, *asShot, 0);
     QVERIFY(!full.isNull());
-    QCOMPARE(full.format(), QImage::Format_ARGB32_Premultiplied);
+    QCOMPARE(full.format(), QImage::Format_RGBA64_Premultiplied);   // a 16-bit layer (mac RawImporter.layer)
     QCOMPARE(full.width(), 1301);
     QCOMPARE(full.height(), 976);
 
@@ -855,6 +863,120 @@ void TestCameraRaw::testCameraRawDialogPreviewRollbackRevisionLifecycle()
     }
 }
 
+
+void TestCameraRaw::testRawLightAndTint()
+{
+    // Every light the sliders reach reads back as the temperature and tint that made it.
+    for (const double temperature : {2000.0, 2856.0, 4000.0, 5000.0, 6500.0, 9000.0, 12000.0})
+        for (const double tint : {-120.0, -30.0, 0.0, 30.0, 120.0}) {
+            double readTemperature = 0, readTint = 0;
+            RawColor::describeLight(RawColor::lightColor(temperature, tint), readTemperature, readTint);
+            QVERIFY2(std::abs(readTemperature - temperature) < temperature * .002, qPrintable(QStringLiteral("%1/%2 read as %3").arg(temperature).arg(tint).arg(readTemperature)));
+            QVERIFY2(std::abs(readTint - tint) < .5, qPrintable(QStringLiteral("%1/%2 read as %3").arg(temperature).arg(tint).arg(readTint)));
+        }
+    // sRGB's white is daylight at 6504 K; a lamp is redder, shade bluer, and a positive tint is greener light.
+    double temperature = 0, tint = 0;
+    RawColor::describeLight({1, 1, 1}, temperature, tint);
+    QVERIFY(std::abs(temperature - 6504) < 15);
+    const auto lamp = RawColor::lightColor(2856, 0), shade = RawColor::lightColor(9000, 0), plain = RawColor::lightColor(5000, 0), green = RawColor::lightColor(5000, 60);
+    QVERIFY(lamp[0] > lamp[2] * 3);
+    QVERIFY(shade[2] > shade[0]);
+    QVERIFY(green[1] / (green[0] + green[2]) > plain[1] / (plain[0] + plain[2]));
+}
+
+void TestCameraRaw::testRawToneCurve()
+{
+    QCOMPARE(RawColor::toneCurve(0), 0.0);
+    QCOMPARE(RawColor::toneCurve(1), 1.0);
+    double last = 0;
+    for (int i = 1; i <= 4096; ++i) {
+        const double value = RawColor::toneCurve(i / 4096.0);
+        QVERIFY(value > last || value == 1.0);
+        last = value;
+    }
+    QVERIFY(RawColor::toneCurve(.18) > .36 && RawColor::toneCurve(.18) < .42);   // the middle is lifted…
+    QVERIFY(RawColor::toneCurve(1 / 512.0) < 1 / 512.0);                          // …and the deep shadows go down
+    // None of it is plain sRGB: flat and neutral, never gray.
+    const RawColor::ToneTable flat(0), full(1);
+    for (const float light : {0.0f, .01f, .18f, .5f, 1.0f}) {
+        const double expected = light <= .0031308 ? 12.92 * light : 1.055 * std::pow(double(light), 1 / 2.4) - .055;
+        QVERIFY(std::abs(flat(light) - expected) < 1e-4);
+    }
+    QVERIFY(full(.18f) > flat(.18f));
+    QCOMPARE(full(4.0f), 1.0f);
+}
+
+void TestCameraRaw::testRawSlidersMoveTheLight()
+{
+    const QString path = QStringLiteral(FIXTURES_DIR) + QStringLiteral("/raw/sample.kdc");
+    const auto asShot = RawImporter::asShot(path);
+    QVERIFY(asShot.has_value());
+    struct Mean { double r = 0, g = 0, b = 0; };
+    const auto develop = [&](const RawDevelopSettings &settings) { return RawImporter::develop(path, settings, 400); };
+    const auto linear = [](int value) { const double v = value / 255.0; return v <= .04045 ? v / 12.92 : std::pow((v + .055) / 1.055, 2.4); };
+    const auto mean = [&](const QImage &image) {
+        Mean sum;
+        for (int y = 0; y < image.height(); ++y) for (int x = 0; x < image.width(); ++x) { const QRgb p = image.pixel(x, y); sum.r += linear(qRed(p)); sum.g += linear(qGreen(p)); sum.b += linear(qBlue(p)); }
+        const double count = double(image.width()) * image.height();
+        return Mean{sum.r / count, sum.g / count, sum.b / count};
+    };
+    // Exposure is stops of light: with the curve off, one down is half as bright, all the way to both ends of the slider.
+    RawDevelopSettings flat = *asShot; flat.boost = 0;
+    const Mean base = mean(develop(flat));
+    for (const float stops : {-1.0f, -2.0f, -3.0f}) {
+        RawDevelopSettings darker = flat; darker.exposure = stops;
+        const double ratio = mean(develop(darker)).g / base.g;
+        QVERIFY2(std::abs(ratio / std::exp2(stops) - 1) < .03, qPrintable(QStringLiteral("%1 stops made %2").arg(stops).arg(ratio)));
+    }
+    double last = 0;
+    for (const float stops : {-3.0f, -1.5f, 0.0f, 1.5f, 3.0f}) {
+        RawDevelopSettings moved = *asShot; moved.exposure = stops;
+        const double now = mean(develop(moved)).g;
+        QVERIFY(now > last); last = now;
+    }
+    // Boost 0 still holds the picture, and boost only adds to it bit by bit.
+    const QImage none = develop(flat);
+    int darkest = 255, brightest = 0;
+    for (int y = 0; y < none.height(); ++y) for (int x = 0; x < none.width(); ++x) { darkest = std::min(darkest, qGreen(none.pixel(x, y))); brightest = std::max(brightest, qGreen(none.pixel(x, y))); }
+    QVERIFY(brightest - darkest > 150);
+    // The first step off the camera's white balance is a small one, and warmer and more magenta go the right way.
+    const Mean camera = mean(develop(*asShot));
+    RawDevelopSettings nudged = *asShot; nudged.temperature += 10;
+    const Mean step = mean(develop(nudged));
+    QVERIFY(std::abs(step.r - camera.r) < .004 && std::abs(step.b - camera.b) < .004);
+    RawDevelopSettings warm = flat, magenta = flat; warm.temperature = 9000; magenta.tint += 40;
+    warm.exposure = magenta.exposure = -1;   // clear of the whites
+    const Mean warmer = mean(develop(warm)), pinker = mean(develop(magenta));
+    QVERIFY(warmer.r / warmer.b > base.r / base.b * 1.15);
+    QVERIFY(pinker.g / (pinker.r + pinker.b) < base.g / (base.r + base.b) * .95);
+    // The held frame gives what a fresh decode does.
+    const QImage kept = develop(*asShot);
+    RawImporter::release(path);
+    QCOMPARE(develop(*asShot), kept);
+}
+
+void TestCameraRaw::testRawNoiseReduction()
+{
+    const QString path = QStringLiteral(FIXTURES_DIR) + QStringLiteral("/raw/sample.kdc");
+    const auto asShot = RawImporter::asShot(path);
+    QVERIFY(asShot.has_value());
+    // How busy the picture is from one pixel to the next, and its mean color, at each amount.
+    const auto measure = [&](float amount) {
+        RawDevelopSettings settings = *asShot; settings.noiseReduction = amount;
+        const QImage image = RawImporter::develop(path, settings);
+        double busy = 0, r = 0, g = 0, b = 0;
+        for (int y = 0; y < image.height(); ++y) for (int x = 1; x < image.width(); ++x) {
+            const QRgb p = image.pixel(x, y);
+            busy += std::abs(qGreen(p) - qGreen(image.pixel(x - 1, y))); r += qRed(p); g += qGreen(p); b += qBlue(p);
+        }
+        const double count = double(image.width() - 1) * image.height();
+        return std::array<double, 4>{busy / count, r / count, g / count, b / count};
+    };
+    const auto none = measure(0), half = measure(.5f), all = measure(1);
+    QVERIFY(half[0] < none[0]);
+    QVERIFY(all[0] < half[0]);
+    for (size_t c = 1; c < 4; ++c) QVERIFY2(std::abs(all[c] - none[c]) < 1.5, "Noise reduction must not shift the colors");
+}
 
 void TestCameraRaw::testRawDevelopDialogDebounceSerializationAndCancellationLifecycle()
 {

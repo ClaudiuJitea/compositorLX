@@ -125,7 +125,7 @@ The old note that LX can't drag an effect row onto another layer is out of date:
 | High | Brush coverage (Airbrush continuous deposition, Pencil density) | Unchanged from 0.7.6; the Pencil adds a float density per pixel that suits a compute pass | |
 | Medium | 16-bit PSD channel decode and prediction | 196 ms for two 4000 × 3000 16-bit layers, single-threaded per channel | OpenMP over channels first; GPU not worth the upload |
 | Low | WebP encode | libwebp is CPU-only; lossless at 4000 × 3000 takes 1.8 s | Run it off the UI thread with progress (it already is for the export) |
-| Low | Rim Light, Volumetric Light, movie conversion, hardware decoding | Unchanged | See UPSTREAM_SYNC_1.7.6.md |
+| Low | Rim Light, Volumetric Light, movie conversion, hardware decoding | Unchanged | See [UPSTREAM_SYNC_2.2.1.md](UPSTREAM_SYNC_2.2.1.md#gpu-candidates-still-on-the-cpu) |
 
 ## Measurements
 

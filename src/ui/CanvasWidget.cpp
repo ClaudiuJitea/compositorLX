@@ -36,6 +36,7 @@
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <utility>
 #include <cmath>
 #include <iostream>
 
@@ -340,6 +341,7 @@ void CanvasWidget::applyPreviewState(Document &snapshot) const
     // A distortion being shaped shows the layers already warped into it, not only its outline.
     if ((pendingDistortion_ || (movingLayer_ && transformDrag_ == TransformDrag::Distort)) && session_ && session_->document() == document_)
         session_->distortLayersInto(snapshot, distortionCorners_, transformMask_);
+    previewWarp(snapshot);
     // The frame playing in place of the movie layer's own; it may be decoded smaller, and is shown at the layer's size.
     if (moviePreview_) for (Layer &layer : snapshot.layers) if (layer.id == moviePreview_->first && layer.movie) {
         layer.image = moviePreview_->second; break;
@@ -501,7 +503,7 @@ void CanvasWidget::setTool(Tool tool)
 {
     if (floatingTransform_ && tool != Tool::Move) emit floatingTransformCommitRequested();
     if (pendingGradient_ && tool != Tool::Gradient) resolvePendingGradient(true);
-    if (pendingDistortion_ && tool != Tool::Move) resolvePendingDistortion(true);
+    if ((pendingDistortion_ || warp_) && tool != Tool::Move) resolvePendingDistortion(true);
     if (tool_ == Tool::Crop && tool != Tool::Crop) resolvePendingCrop(false);
     if (tool != tool_) { lassoPoints_.clear(); selectionDragging_ = false; }
     tool_ = tool;
@@ -608,6 +610,7 @@ void CanvasWidget::resolvePendingGradient(bool commit)
 
 void CanvasWidget::resolvePendingDistortion(bool apply)
 {
+    endWarp(apply);
     if (!pendingDistortion_) return;
     if (apply) { QPolygonF polygon; for (const QPointF &point : distortionCorners_) polygon << point; emit layerDistortionRequested(polygon, transformMask_); }
     pendingDistortion_ = false;
@@ -617,8 +620,9 @@ void CanvasWidget::resolvePendingDistortion(bool apply)
 
 void CanvasWidget::resolvePendingCrop(bool apply)
 {
-    if (!cropRect_) return;
-    if (apply) {
+    if (!cropRect_) { cropCorners_.reset(); return; }
+    if (const auto corners = std::exchange(cropCorners_, std::nullopt); apply && corners) emit perspectiveCropRequested(*corners);
+    else if (apply) {
         const QRectF value = cropRect_->normalized();
         emit cropRequested(QRect(qRound(value.x()), qRound(value.y()), std::max(1, qRound(value.width())), std::max(1, qRound(value.height()))));
     }
@@ -635,10 +639,17 @@ void CanvasWidget::setDocument(std::shared_ptr<Document> document, bool invalida
     renderDirty_ = true;
     renderAgain_ = false;
     ++renderGeneration_;
+    fitOpened();
+}
+
+// A document just opened is fitted, or centered at 100% when it's smaller than the view. Before the canvas is on screen its
+// size isn't the one it will have, so the fit waits for that: the first frame is drawn in place (mac ececdf6).
+void CanvasWidget::fitOpened()
+{
     panOffset_ = {};
-    fitPending_ = true;
     fitCanvas();
     if (zoom_ > 1) zoomTo(1, rect().center());
+    fitPending_ = !isVisible();
 }
 
 void CanvasWidget::fitCanvas()
@@ -935,6 +946,7 @@ std::optional<CanvasWidget::DragOutSize> CanvasWidget::dragOutSize() const
 void CanvasWidget::paintEvent(QPaintEvent *event)
 {
     Q_UNUSED(event)
+    if (document_) fitPending_ = false;
     if(gpuViewport_&&!gpuViewport_->isHidden()){gpuViewport_->update();return;}
     QPainter painter(this);
     paintCanvas(painter);
@@ -1126,7 +1138,8 @@ void CanvasWidget::paintCanvas(QPainter &painter)
         painter.restore();
     }
 
-    if (tool_ == Tool::Crop) {
+    if (visibleCropCorners()) paintCropCorners(painter, target);
+    else if (tool_ == Tool::Crop) {
         const QRectF crop = cropRect_.value_or(QRectF(QPointF(), QSizeF(document_->canvasSize))).normalized();
         const QRectF box(target.topLeft() + crop.topLeft() * zoom_, crop.size() * zoom_);
         painter.save();
@@ -1156,7 +1169,8 @@ void CanvasWidget::paintCanvas(QPainter &painter)
         for (int i = 0; i < 4; ++i) { const QPointF midpoint = (polygon[i] + polygon[(i + 1) % 4]) / 2; painter.drawRect(QRectF(midpoint.x() - 3, midpoint.y() - 3, 6, 6)); }
         painter.restore();
     }
-    const QRectF groupBounds = !distortionActive && transformControlsVisible() && transformsAsGroup() && !transformMask_ ? selectedLayersBounds() : QRectF();
+    if (warp_) paintWarp(painter, target);
+    const QRectF groupBounds = !distortionActive && !warp_ && transformControlsVisible() && transformsAsGroup() && !transformMask_ ? selectedLayersBounds() : QRectF();
     if (!groupBounds.isEmpty()) {
         painter.save();
         const QRectF box(target.topLeft() + groupBounds.topLeft() * zoom_, groupBounds.size() * zoom_);
@@ -1172,7 +1186,7 @@ void CanvasWidget::paintCanvas(QPainter &painter)
         for (const QPointF &point : points) painter.drawRect(QRectF(point.x() - handle / 2, point.y() - handle / 2, handle, handle));
         // No handle above the box: rotation is from just outside any corner (mac 90e7948).
         painter.restore();
-    } else if (!distortionActive && transformControlsVisible() && document_->activeLayerId) {
+    } else if (!distortionActive && !warp_ && transformControlsVisible() && document_->activeLayerId) {
         const auto it = std::find_if(document_->layers.cbegin(), document_->layers.cend(), [this](const Layer &layer) {
             return layer.id == *document_->activeLayerId;
         });
@@ -1367,7 +1381,7 @@ void CanvasWidget::resizeEvent(QResizeEvent *event)
 {
     QWidget::resizeEvent(event);
     if(gpuViewport_)gpuViewport_->setGeometry(rect());
-    if (fitPending_) fitCanvas();
+    if (fitPending_) fitOpened();
     else emit viewportChanged();
 }
 
@@ -1435,7 +1449,7 @@ bool CanvasWidget::event(QEvent *event)
 bool CanvasWidget::escapeHasNothingToCancel() const
 {
     return !guideDragging_ && !brushDrawing_ && !creationDragging_ && !persistentTransform_ && !cropRect_
-        && !pendingDistortion_ && !pendingGradient_ && !floatingTransform_ && lassoPoints_.isEmpty()
+        && !pendingDistortion_ && !warp_ && !pendingGradient_ && !floatingTransform_ && lassoPoints_.isEmpty()
         && !textEditingLayer_ && !movingLayer_ && !panning_;
 }
 
@@ -1531,6 +1545,10 @@ void CanvasWidget::mousePressEvent(QMouseEvent *event)
     if (editorInteractionBlocked_) { event->accept(); return; }
     if (event->button() == Qt::LeftButton && document_ && tool_ == Tool::Crop) {
         const QPointF point = (event->position() - canvasRect().topLeft()) / zoom_;
+        if (cropPerspective_) {
+            if (!pressCropCorners(point)) { cropDrag_ = CropDrag::Create; cropStart_ = point; cropOriginal_ = {}; cropRect_.reset(); }
+            setFocus(); event->accept(); return;
+        }
         const QRectF visible = cropRect_.value_or(QRectF(QPointF(), QSizeF(document_->canvasSize))).normalized();
         const double tolerance = 8.0 / zoom_;
         const std::array<QPair<QPoint, QPointF>, 8> handles{{
@@ -1646,6 +1664,7 @@ void CanvasWidget::mousePressEvent(QMouseEvent *event)
         const QPointF point = (event->position() - canvasRect().topLeft()) / zoom_;
         brushDrawing_ = true; startBrushAxis(point, event->modifiers()); cursorDocument_ = point; const bool continued = event->modifiers().testFlag(Qt::ShiftModifier) && lastBrushPoint_ && lastBrushLayerId_ == document_->activeLayerId && lastBrushMask_ == maskTarget_; emit blurStrokeStarted(continued ? *lastBrushPoint_ : point); if (continued) emit brushStrokeContinued(point); event->accept(); return;
     }
+    if (event->button() == Qt::LeftButton && tool_ == Tool::Move && warp_) { pressWarp(event); return; }
     if (event->button() == Qt::LeftButton && tool_ == Tool::Move && session_ && session_->canEditGuides()) {
         const QPointF pressPoint = (event->position() - canvasRect().topLeft()) / zoom_;
         if (auto hit = session_->hitGuide(pressPoint, 5.0 / zoom_)) {
@@ -1937,6 +1956,7 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
     }
     if (cropDrag_ != CropDrag::None && document_ && tool_ == Tool::Crop) {
         const QPointF point = (event->position() - canvasRect().topLeft()) / zoom_;
+        if (cropDrag_ == CropDrag::Corners) { dragCropCorners(point); event->accept(); return; }
         const QPointF delta = point - cropStart_;
         const bool symmetric = fromCenter(event->modifiers());
         QRectF next;
@@ -1982,9 +2002,10 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
             }
         }
         next = QRectF(std::round(next.x()), std::round(next.y()), std::max(1.0, std::round(next.width())), std::max(1.0, std::round(next.height())));
-        if (next.width() <= 30000 && next.height() <= 30000 && std::abs(next.x()) <= 1000000 && std::abs(next.y()) <= 1000000) cropRect_ = next;
+        if (next.width() <= 30000 && next.height() <= 30000 && std::abs(next.x()) <= 1000000 && std::abs(next.y()) <= 1000000) { cropRect_ = next; emit pendingCropChanged(true); }
         update(); event->accept(); return;
     }
+    if (warpDrag_) { dragWarp(event); return; }
     if (movingLayer_ && document_ && document_->activeLayerId) {
         const QPointF point = (event->position() - canvasRect().topLeft()) / zoom_;
         if (duplicateOnMove_ && !duplicateIssued_ && QLineF(point, moveStartDocument_).length() > 0) {
@@ -2193,6 +2214,7 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
     else if (tool_ == Tool::Brush || tool_ == Tool::Eraser || tool_ == Tool::Healing || tool_ == Tool::Blur
         || (tool_ == Tool::Clone && cloneSource_ && !event->modifiers().testFlag(Qt::AltModifier) && !cloneSourcePickArmed_)) setCursor(Qt::BlankCursor);
     else if (tool_ == Tool::Hand) setCursor(Qt::OpenHandCursor);
+    else if (warp_) setCursor(warpCursor(hover, event->modifiers()));
     else if (tool_ == Tool::Zoom) setCursor(zoomCursor(event->modifiers().testFlag(Qt::AltModifier) != zoomOutMode_));
     else if (tool_ == Tool::Text) setCursor(Qt::IBeamCursor);
     else if (tool_ == Tool::Eyedropper) setCursor(eyedropperCursor());
@@ -2204,6 +2226,7 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent *event)
             setCursor(event->modifiers().testFlag(Qt::AltModifier) ? Qt::DragCopyCursor : Qt::SizeAllCursor);
         else refreshSelectionCursor();
     } else if (tool_ == Tool::Gradient || tool_ == Tool::Shape || tool_ == Tool::Clone) setCursor(Qt::CrossCursor);
+    else if (cropPerspective_ && tool_ == Tool::Crop && document_) setCursor(cropCornersCursor(hover));
     else if (tool_ == Tool::Crop && document_) {
         const QRectF crop = cropRect_.value_or(QRectF(QPointF(), QSizeF(document_->canvasSize))).normalized();
         const double tolerance = 8.0 / zoom_; QPoint handle;
@@ -2299,6 +2322,7 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent *event)
     if (pixelDragging_ && event->button() == Qt::LeftButton) {
         pixelDragging_ = false; unsetCursor(); emit floatingTransformCommitRequested(); event->accept(); return;
     }
+    if (warpDrag_ && event->button() == Qt::LeftButton) { warpDrag_.reset(); refreshCursor(); event->accept(); return; }
     if (movingLayer_ && event->button() == Qt::LeftButton) {
         const bool distorted = transformDrag_ == TransformDrag::Distort;
         movingLayer_ = false;
@@ -2412,6 +2436,7 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent *event)
 void CanvasWidget::mouseDoubleClickEvent(QMouseEvent *event)
 {
     if (editorInteractionBlocked_) { event->accept(); return; }
+    if (warp_ && event->button() == Qt::LeftButton) { mousePressEvent(event); return; }
     if (event->button() == Qt::LeftButton && document_ && (tool_ == Tool::Move || tool_ == Tool::Text)) {
         const QPointF point = (event->position() - canvasRect().topLeft()) / zoom_;
         if (const auto hit = textLayerAt(*document_, point)) { if (tool_ != Tool::Text) setTool(Tool::Text); emit textLayerEditRequested(*hit); event->accept(); return; }
@@ -2425,6 +2450,7 @@ void CanvasWidget::mouseDoubleClickEvent(QMouseEvent *event)
 void CanvasWidget::leaveEvent(QEvent *event)
 {
     cursorDocument_.reset();
+    if (probeHover_) emit probeLeft();
     if (!panning_) setCursor(Qt::ArrowCursor);
     update();
     QWidget::leaveEvent(event);
@@ -2474,6 +2500,7 @@ void CanvasWidget::keyPressEvent(QKeyEvent *event)
     }
     if (effectiveKey == Qt::Key_Left || effectiveKey == Qt::Key_Right
         || effectiveKey == Qt::Key_Up || effectiveKey == Qt::Key_Down) {
+        if (warp_) { event->accept(); return; }   // the mesh stays over the layer (mac nudgeLayer)
         const int step = effectiveModifiers.testFlag(Qt::ShiftModifier) ? 10 : 1;
         const QPointF delta(effectiveKey == Qt::Key_Left ? -step : effectiveKey == Qt::Key_Right ? step : 0,
                             effectiveKey == Qt::Key_Up ? -step : effectiveKey == Qt::Key_Down ? step : 0);
@@ -2526,14 +2553,16 @@ void CanvasWidget::keyPressEvent(QKeyEvent *event)
     }
     if (tool_ == Tool::Crop && cropRect_ && (effectiveKey == Qt::Key_Left || effectiveKey == Qt::Key_Right || effectiveKey == Qt::Key_Up || effectiveKey == Qt::Key_Down)) {
         const int step = effectiveModifiers.testFlag(Qt::ShiftModifier) ? 10 : 1;
-        cropRect_->translate(effectiveKey == Qt::Key_Left ? -step : effectiveKey == Qt::Key_Right ? step : 0,
-                             effectiveKey == Qt::Key_Up ? -step : effectiveKey == Qt::Key_Down ? step : 0);
+        const QPointF by(effectiveKey == Qt::Key_Left ? -step : effectiveKey == Qt::Key_Right ? step : 0,
+                         effectiveKey == Qt::Key_Up ? -step : effectiveKey == Qt::Key_Down ? step : 0);
+        cropRect_->translate(by);
+        if (cropCorners_) for (QPointF &corner : *cropCorners_) corner += by;
         update(); event->accept(); return;
     }
-    if (pendingDistortion_ && (effectiveKey == Qt::Key_Return || effectiveKey == Qt::Key_Enter)) {
+    if ((pendingDistortion_ || warp_) && (effectiveKey == Qt::Key_Return || effectiveKey == Qt::Key_Enter)) {
         resolvePendingDistortion(true); event->accept(); return;
     }
-    if (pendingDistortion_ && effectiveKey == Qt::Key_Escape) {
+    if ((pendingDistortion_ || warp_) && effectiveKey == Qt::Key_Escape) {
         resolvePendingDistortion(false); event->accept(); return;
     }
     if (pendingGradient_ && (effectiveKey == Qt::Key_Return || effectiveKey == Qt::Key_Enter)) {

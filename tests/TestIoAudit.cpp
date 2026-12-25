@@ -1012,7 +1012,7 @@ void TestIoAudit::batchImportIsOneUndoEntryAndFailuresAddNone()
     // Into a document that is open, the batch is one undo step, and failures add none.
     QVERIFY(window.importImageFiles({png, missing, png}));
     QCOMPARE(session.history().undoCount(), 1);
-    QCOMPARE(session.history().undoName(), QStringLiteral("Import Images"));
+    QCOMPARE(session.history().undoName(), QStringLiteral("Import"));
     QCOMPARE(session.document()->layers.size(), 4);
     session.undo();
     QVERIFY(*session.document() == imported);
@@ -1078,7 +1078,7 @@ void TestIoAudit::receiveFilesOpensOneProjectThenImports()
     QVERIFY(titles.contains(QStringLiteral("Open one project at a time")));
     QVERIFY(window.document() == nullptr);
     // One project plus an image: the project opens, then the image comes in as a layer of it (no drop point).
-    QVERIFY(window.receiveFiles({projectA, png}, QPointF(5, 5)));
+    QVERIFY(window.receiveFiles({projectA, png}));
     QCOMPARE(window.document()->layers.size(), 2);
     QCOMPARE(QFileInfo(window.document()->projectPath).fileName(), QStringLiteral("A.comp"));
     QCOMPARE(window.document()->canvasSize, QSize(40, 30));
@@ -1540,10 +1540,18 @@ void TestIoAudit::menuShortcutsMatchMacMenus()
     int checked = 0;
     for (const ShortcutDefinition &definition : manager.definitions()) {
         if (!definition.isMenu()) continue;
+        // The CMYK commands ship without a key, as on macOS; one assigned to them has to reach their menu item.
+        const bool unassigned = definition.defaultShortcut.isEmpty();
+        if (unassigned) {
+            QVERIFY2(definition.title.startsWith(QStringLiteral("CMYK ")), qPrintable(definition.id()));
+            manager.setOverride(definition.id(), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_F9));
+        }
+        const QKeySequence expected = manager.shortcut(definition.id());
         bool found = false;
         for (QAction *action : window.findChildren<QAction *>()) {
-            if (action->shortcut() == definition.defaultShortcut && !definition.defaultShortcut.isEmpty()) { found = true; break; }
+            if (!expected.isEmpty() && action->shortcut() == expected) { found = true; break; }
         }
+        if (unassigned) manager.clearOverride(definition.id());
         QVERIFY2(found, qPrintable(QStringLiteral("no QAction carries %1 (%2)").arg(definition.id(), definition.defaultShortcut.toString())));
         ++checked;
     }

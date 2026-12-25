@@ -107,7 +107,8 @@ QImage RgbSplitSettings::applyCpu(const QImage &image, unsigned sides) const
     auto *output = reinterpret_cast<float *>(result.bits());
     const qsizetype outStride = result.bytesPerLine() / sizeof(float);
     const double radians = angle * M_PI / 180;
-    const QPointF direction(std::cos(radians), std::sin(radians));
+    // Counterclockwise, rows running top-down: up is a smaller row (mac PixelFilter.rgbSplit).
+    const QPointF direction(std::cos(radians), -std::sin(radians));
     const int spectral = spectralSamples(), smear = smearSamples();
     const auto axisAt = [&](QPointF at) { return radial ? (at - center) / std::max(1.0, reach) : direction; };
     // The spectrum, from `plane` (`pw` × `ph`, its origin `offset` pixels before the image's) into the result.
@@ -203,15 +204,22 @@ RgbSplitSettings rgbSplitFromJson(const QJsonObject &adjustment, QSize size, con
 BloomFilterSettings bloomFromJson(const QJsonObject &adjustment, double unitsPerPixel)
 {
     const auto settings = adjustment.value("filterLayerSettings").toObject();
-    return {settings.value("bloomAmount").toDouble(40), settings.value("bloomRadius").toDouble(24) / std::max(.000001, unitsPerPixel)};
+    return {settings.value("bloomAmount").toDouble(40), settings.value("bloomRadius").toDouble(24) / std::max(.000001, unitsPerPixel),
+            settings.value("bloomThreshold").toDouble()};
 }
 QImage applyFilterLayer(const QImage &image, const QJsonObject &adjustment, const QPointF &origin, double unitsPerPixel)
 {
     const QString kind = adjustment.value("kind").toString();
-    if (kind == "Progressive Blur") return progressiveFromJson(adjustment, image.size(), origin, unitsPerPixel).apply(image);
+    if (kind == "Progressive Blur") {
+        auto blur = progressiveFromJson(adjustment, image.size(), origin, unitsPerPixel);
+        const int room = int(std::ceil(3 * std::max(std::clamp(blur.from, 0., 250.), std::clamp(blur.to, 0., 250.)))) + 6;
+        blur.start += QPointF(room, room);
+        blur.end += QPointF(room, room);
+        return RasterOperations::pastEdges(image, room, [&blur](const QImage &picture) { return blur.apply(picture); });
+    }
     if (kind == "Bloom / Glow") {
         const auto bloom = bloomFromJson(adjustment, unitsPerPixel);
-        return RasterOperations::bloomGlow(image, bloom.amount, bloom.radius);
+        return RasterOperations::bloomGlow(image, bloom.amount, bloom.radius, bloom.threshold);
     }
     return rgbSplitFromJson(adjustment, image.size(), origin, unitsPerPixel).apply(image, 15);
 }

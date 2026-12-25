@@ -1,8 +1,11 @@
 #include "io/CMYK.h"
 #include <lcms2.h>
+#include <QDateTime>
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QMutex>
+#include <QPair>
 #include <QPainter>
 #include <QSettings>
 #include <QStandardPaths>
@@ -24,18 +27,43 @@ std::optional<CMYKProfile> CMYKProfile::fromData(const QByteArray &data, const Q
     cmsCloseProfile(profile);
     if (!valid)
         return std::nullopt;
-    return CMYKProfile{name.isEmpty() ? QString::fromUtf8(description) : name, data};
+    const QString described = QString::fromUtf8(description).trimmed();
+    return CMYKProfile{!name.isEmpty() ? name : !described.isEmpty() ? described : QStringLiteral("Embedded CMYK Profile"), data};
 }
 namespace CMYK
 {
-QVector<CMYKProfile> installed()
+namespace
+{
+// Where profiles loaded with Load Profile go, copied so they stay readable.
+QString loadedFolder()
+{
+    return QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/CMYK Profiles");
+}
+QStringList folders()
+{
+    return {QStringLiteral("/usr/share/color/icc"), QStringLiteral("/usr/local/share/color/icc"),
+            QDir::homePath() + QStringLiteral("/.color/icc"),
+            QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/color/icc"),
+            loadedFolder()};
+}
+// The folders and the ones inside them, with when each last changed.
+using FolderDates = QVector<QPair<QString, QDateTime>>;
+FolderDates changeDates(const QStringList &roots)
+{
+    FolderDates out;
+    for (const QString &root : roots) {
+        out.push_back({root, QFileInfo(root).lastModified()});
+        QDirIterator it(root, QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+        while (it.hasNext()) {
+            const QString folder = it.next();
+            out.push_back({folder, it.fileInfo().lastModified()});
+        }
+    }
+    return out;
+}
+QVector<CMYKProfile> read(const QStringList &roots)
 {
     QVector<CMYKProfile> out;
-    QStringList roots{
-        QStringLiteral("/usr/share/color/icc"), QStringLiteral("/usr/local/share/color/icc"),
-        QDir::homePath() + QStringLiteral("/.color/icc"),
-        QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation) + QStringLiteral("/color/icc"),
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/CMYK Profiles")};
     for (const QString &root : roots) {
         QDirIterator it(root, {QStringLiteral("*.icc"), QStringLiteral("*.icm")}, QDir::Files,
                         QDirIterator::Subdirectories);
@@ -52,15 +80,57 @@ QVector<CMYKProfile> installed()
               [](const auto &a, const auto &b) { return a.name.localeAwareCompare(b.name) < 0; });
     return out;
 }
+} // namespace
+QVector<CMYKProfile> installed()
+{
+    static QMutex lock;
+    static FolderDates known;
+    static QVector<CMYKProfile> profiles;
+    static bool read_ = false;
+    const QStringList roots = folders();
+    const FolderDates changed = changeDates(roots);
+    const QMutexLocker guard(&lock);
+    if (!read_ || known != changed) {
+        profiles = read(roots);
+        known = changed;
+        read_ = true;
+    }
+    return profiles;
+}
+std::optional<CMYKProfile> generic(const QVector<CMYKProfile> &from)
+{
+    for (const char *name : {"Generic CMYK Profile", "default_cmyk"})
+        for (const CMYKProfile &profile : from)
+            if (profile.name == QLatin1String(name)) return profile;
+    return from.isEmpty() ? std::nullopt : std::optional<CMYKProfile>(from.first());
+}
+CMYKProfile adopt(const CMYKProfile &profile)
+{
+    for (const CMYKProfile &known : installed())
+        if (known.data == profile.data) {
+            choose(known);
+            return known;
+        }
+    QDir().mkpath(loadedFolder());
+    QString file = profile.name;
+    file.replace(QLatin1Char('/'), QLatin1Char('-'));
+    QSaveFile out(loadedFolder() + QLatin1Char('/') + file + QStringLiteral(".icc"));
+    if (out.open(QIODevice::WriteOnly) && out.write(profile.data) == profile.data.size()) (void)out.commit();
+    choose(profile);
+    return profile;
+}
 std::optional<CMYKProfile> chosen()
+{
+    return chosen(installed());
+}
+std::optional<CMYKProfile> chosen(const QVector<CMYKProfile> &from)
 {
     QSettings settings;
     const auto data = settings.value(QStringLiteral("cmykProfileData")).toByteArray();
     if (const auto p =
             CMYKProfile::fromData(data, settings.value(QStringLiteral("cmykProfileName")).toString()))
         return p;
-    const auto profiles = installed();
-    return profiles.isEmpty() ? std::nullopt : std::optional<CMYKProfile>(profiles.first());
+    return generic(from);
 }
 bool choose(const CMYKProfile &p)
 {
@@ -79,8 +149,7 @@ std::optional<CMYKProfile> load(const QString &path)
     auto p = CMYKProfile::fromData(file.readAll(), QFileInfo(path).completeBaseName());
     if (!p)
         return std::nullopt;
-    const QString root =
-        QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + QStringLiteral("/CMYK Profiles");
+    const QString root = loadedFolder();
     QDir().mkpath(root);
     QSaveFile out(root + QLatin1Char('/') + QFileInfo(path).fileName());
     if (!out.open(QIODevice::WriteOnly) || out.write(p->data) != p->data.size() || !out.commit())

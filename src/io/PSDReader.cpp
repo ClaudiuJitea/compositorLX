@@ -1,4 +1,5 @@
 #include "io/PSDReader.h"
+#include "core/ParallelWork.h"
 #include "io/CMYK.h"
 #include "io/PSDText.h"
 #include "io/PSDVector.h"
@@ -1565,9 +1566,24 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
 
     // Channel decoding
     const QSet<int> unpackedChannelIDs = mode==4?QSet<int>{-1,0,1,2,3,-2}:QSet<int>{-1,0,1,2,-2};
-    qint64 usedPixels = 0;
-
-    for (auto &layer : raw) {
+    // Each layer's channels follow the last one's, so where they start is known before any are unpacked, several layers at once
+    // (mac PSDReader). `fitsBudget` above counted every layer's and mask's pixels, so none needs counting on the way.
+    struct Start { const RawLayer *layer; int offset; };
+    QVector<Start> starts;
+    qint64 largest = 0;
+    int channelStart = cursor.offset();
+    for (const RawLayer &layer : std::as_const(raw)) {
+        starts.append({&layer, channelStart});
+        for (const auto &channel : layer.channels)
+            if (!checkedAdd(channelStart, std::max(0, channel.second), channelStart) || channelStart > cursor.size()) {
+                if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
+                return false;
+            }
+        largest = std::max(largest, qint64(std::max(0, layer.right - layer.left)) * std::max(0, layer.bottom - layer.top));
+    }
+    struct Unpacked { QImage image, mask; QString problem; };
+    const auto unpack = [&](RawLayer layer, PSDCursor cursor, Unpacked &made) -> bool {
+        QString *const error = &made.problem;
         const qint64 spanW = static_cast<qint64>(layer.right) - static_cast<qint64>(layer.left);
         const qint64 spanH = static_cast<qint64>(layer.bottom) - static_cast<qint64>(layer.top);
         const qint64 maskSpanW = static_cast<qint64>(layer.maskRight) - static_cast<qint64>(layer.maskLeft);
@@ -1576,11 +1592,6 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
         const int height = static_cast<int>(std::max(0LL, spanH));
         const int maskWidth = static_cast<int>(std::max(0LL, maskSpanW));
         const int maskHeight = static_cast<int>(std::max(0LL, maskSpanH));
-
-        if (!fitsBudget(width, height, maskWidth, maskHeight, layer.hasMask, remainingPixels - usedPixels)) {
-            if (error) *error = psdErrorMessage(PSDErrorCode::TooLarge);
-            return false;
-        }
 
         const qint64 srcSpanW = static_cast<qint64>(layer.sourceRight) - static_cast<qint64>(layer.sourceLeft);
         const qint64 srcSpanH = static_cast<qint64>(layer.sourceBottom) - static_cast<qint64>(layer.sourceTop);
@@ -1641,10 +1652,7 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
 
         if (layer.hasMask && maskWidth > 0 && maskHeight > 0 && planes.contains(-2) &&
             planes[-2].size() >= static_cast<qint64>(maskWidth) * maskHeight) {
-            layer.maskImage = makeMaskImage(maskWidth, maskHeight, planes[-2]);
-            if (!layer.maskImage.isNull()) {
-                usedPixels += (static_cast<qint64>(maskWidth) * maskHeight);
-            }
+            made.mask = makeMaskImage(maskWidth, maskHeight, planes[-2]);
         }
 
         if (width > 0 && height > 0) {
@@ -1662,9 +1670,8 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                     if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
                     return false;
                 }
-                layer.image = makeRgbaImage16(width, height, red, green, blue, alpha);
-                usedPixels += total;
-                continue;
+                made.image = makeRgbaImage16(width, height, red, green, blue, alpha);
+                return true;
             }
             const QVector<quint8> black(total, 0);
             const QVector<quint8> opaque(total, 255);
@@ -1678,9 +1685,25 @@ bool PSDReader::read(const QByteArray &data, PSDImportResult &result, QString *e
                 if (error) *error = psdErrorMessage(PSDErrorCode::Truncated);
                 return false;
             }
-            layer.image = mode==4?cmykImage(width,height,planes.contains(0)?planes[0]:opaque,planes.contains(1)?planes[1]:opaque,planes.contains(2)?planes[2]:opaque,planes.contains(3)?planes[3]:opaque,alpha):makeRgbaImage(width,height,red,green,blue,alpha);
-            usedPixels += total;
+            made.image = mode==4?cmykImage(width,height,planes.contains(0)?planes[0]:opaque,planes.contains(1)?planes[1]:opaque,planes.contains(2)?planes[2]:opaque,planes.contains(3)?planes[3]:opaque,alpha):makeRgbaImage(width,height,red,green,blue,alpha);
         }
+        return true;
+    };
+    const auto unpacked = ParallelWork::map(starts, largest * bytesPerSample, [&](const Start &start) {
+        PSDCursor at = cursor;
+        Unpacked made;
+        if (!at.setOffset(start.offset)) made.problem = psdErrorMessage(PSDErrorCode::Truncated);
+        else if (!unpack(*start.layer, at, made) && made.problem.isEmpty()) made.problem = psdErrorMessage(PSDErrorCode::Truncated);
+        return made;
+    });
+    for (int i = 0; i < raw.size(); ++i) {
+        const Unpacked &made = unpacked[size_t(i)];
+        if (!made.problem.isEmpty()) {
+            if (error) *error = made.problem;
+            return false;
+        }
+        raw[i].image = made.image;
+        raw[i].maskImage = made.mask;
     }
 
     if (!cursor.setOffset(layerSectionEnd)) {

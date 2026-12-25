@@ -387,6 +387,7 @@ int adjustmentRequiredVersion(const QJsonObject &adjustment)
         if (f.value(QStringLiteral("lens")).toObject().contains(QStringLiteral("prismFringe"))) version = std::max(version, 20);
         if (f.contains(QStringLiteral("sharpen"))) version = std::max(version, 19);
         if (f.contains(QStringLiteral("reduceNoise"))) version = std::max(version, 21);
+        if (f.contains(QStringLiteral("bloomThreshold"))) version = std::max(version, 25);
     }
     return version;
 }

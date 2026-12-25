@@ -3,6 +3,7 @@
 
 #include "ui/MainWindow.h"
 
+#include "io/RawImporter.h"
 #include "io/AdjustmentJson.h"
 #include "io/ProjectReader.h"
 #include "io/ProjectWriter.h"
@@ -33,6 +34,7 @@
 #include <QToolButton>
 
 #include <cmath>
+#include <limits>
 #include <functional>
 
 #include <sys/socket.h>
@@ -134,6 +136,8 @@ QString joined(const QString &path, const QString &key) { return path.isEmpty() 
 // the first such value, as macOS's DecodingError names it ("curves.channels.Index 0.Index 1.x"); empty if it fits.
 QString typeProblem(const QJsonValue &base, const QJsonValue &update, const QString &path)
 {
+    // Left out of the settings while it's 0, so there's nothing there to go by.
+    if (path == QLatin1String("filterLayerSettings.bloomThreshold")) return update.isDouble() ? QString() : path;
     if (base.isUndefined() || base.isNull()) return {};
     if (base.isDouble()) {
         if (!update.isDouble()) return path;
@@ -179,7 +183,7 @@ QJsonObject mergedSettings(const QJsonObject &base, const QJsonObject &updates, 
         QStringLiteral("motionAngle"), QStringLiteral("motionDistance"), QStringLiteral("noiseAmount"), QStringLiteral("noiseGaussian"),
         QStringLiteral("noiseMonochromatic"), QStringLiteral("noiseSeed"), QStringLiteral("filterLayerSettings"),
         QStringLiteral("filterLayerSettings.progressiveStart"), QStringLiteral("filterLayerSettings.progressiveEnd"),
-        QStringLiteral("filterLayerSettings.rgbSplitCenter"), QStringLiteral("filterLayerSettings.vignette"), QStringLiteral("filterLayerSettings.tonal"),
+        QStringLiteral("filterLayerSettings.bloomThreshold"), QStringLiteral("filterLayerSettings.rgbSplitCenter"), QStringLiteral("filterLayerSettings.vignette"), QStringLiteral("filterLayerSettings.tonal"),
         QStringLiteral("filterLayerSettings.lens"), QStringLiteral("filterLayerSettings.sharpen"), QStringLiteral("filterLayerSettings.reduceNoise")};
     QJsonObject result = base;
     for (auto it = updates.begin(); it != updates.end() && problem.isEmpty(); ++it) {
@@ -275,6 +279,56 @@ void writeNew(const QString &destination, const std::function<bool(const QString
     if (!linked) fail(QObject::tr("The destination already exists. Choose a new path."));
 }
 
+// import_media's `raw`: the file's as-shot settings with the fields given (mac EditorAutomation.rawSettings).
+RawDevelopSettings rawSettings(RawDevelopSettings settings, bool supportsLensCorrection, const QJsonObject &fields)
+{
+    for (auto it = fields.begin(); it != fields.end(); ++it) {
+        const QString key = it.key();
+        const auto number = [&](double low, double high) {
+            const double value = it.value().toDouble(std::numeric_limits<double>::quiet_NaN());
+            if (!(value >= low && value <= high)) fail(QObject::tr("Invalid raw.%1. Expected a number from %2 to %3.").arg(key).arg(low).arg(high));
+            return float(value);
+        };
+        const auto flag = [&] {
+            if (!it.value().isBool()) fail(QObject::tr("Invalid raw.%1. Expected true or false.").arg(key));
+            return it.value().toBool();
+        };
+        if (key == QLatin1String("exposure")) settings.exposure = number(-3, 3);
+        else if (key == QLatin1String("temperature")) settings.temperature = number(2000, 12000);
+        else if (key == QLatin1String("tint")) settings.tint = number(-150, 150);
+        else if (key == QLatin1String("boost")) settings.boost = number(0, 1);
+        else if (key == QLatin1String("noise_reduction")) settings.noiseReduction = number(0, 1);
+        else if (key == QLatin1String("lens_correction")) {
+            // macOS asks the camera's RAW support; here it's whether a lens profile matches.
+            if (!supportsLensCorrection) fail(QObject::tr("This RAW file does not support raw.%1.").arg(key));
+            settings.lensCorrection = flag();
+        } else if (key == QLatin1String("highlight_recovery")) settings.highlightRecovery = flag();
+        else fail(QObject::tr("Unknown field raw.%1.").arg(key));
+    }
+    return settings;
+}
+
+// Whether the program at the other end has gone (it stopped waiting for an answer, and said nothing was changed).
+bool hungUp(const QLocalSocket &socket)
+{
+    char next;
+    return ::recv(int(socket.socketDescriptor()), &next, 1, MSG_PEEK | MSG_DONTWAIT) == 0;
+}
+
+void answer(QLocalSocket *socket, const QJsonObject &reply)
+{
+    socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+    socket->flush();
+}
+
+// Said rather than dropped, which the companion could only report as no response (mac EditorAutomation.take).
+void refuse(QLocalSocket *socket, const QString &reason)
+{
+    socket->setProperty("answered", true);
+    answer(socket, {{QStringLiteral("error"), QObject::tr("Compositor refused the request: %1").arg(reason)}});
+    socket->disconnectFromServer();
+}
+
 } // namespace
 
 void MainWindow::startMcpServer()
@@ -297,21 +351,25 @@ void MainWindow::startMcpServer()
             // Only this user's programs: the socket's permissions say so, and so must the peer.
             ucred peer{}; socklen_t size = sizeof peer;
             if (::getsockopt(int(socket->socketDescriptor()), SOL_SOCKET, SO_PEERCRED, &peer, &size) != 0 || peer.uid != ::getuid()) {
-                socket->abort();
+                refuse(socket, tr("it belongs to another user."));
                 continue;
             }
             connect(socket, &QLocalSocket::readyRead, this, [this, socket] {
                 if (socket->property("answered").toBool() || !socket->canReadLine()) {
-                    if (socket->bytesAvailable() > 256 * 1024) socket->abort();
+                    if (!socket->property("answered").toBool() && socket->bytesAvailable() > 256 * 1024) refuse(socket, tr("it’s too large."));
                     return;
                 }
                 socket->setProperty("answered", true);
                 const QJsonDocument parsed = QJsonDocument::fromJson(socket->readLine());
                 const QPointer<QLocalSocket> guard(socket);
-                const QJsonObject reply = parsed.isObject() ? mcpPerform(parsed.object()) : QJsonObject{{QStringLiteral("error"), tr("Invalid request.")}};
+                if (!parsed.isObject()) { refuse(socket, tr("it couldn’t be understood.")); return; }
+                // Carried out only for a companion that's still there, and it's told so: a timeout can then say whether
+                // anything may have changed.
+                if (hungUp(*socket)) { socket->abort(); return; }
+                if (parsed.object().value(QStringLiteral("acknowledge")).toBool()) answer(socket, {{QStringLiteral("taken"), true}});
+                const QJsonObject reply = mcpPerform(parsed.object());
                 if (!guard) return;
-                socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
-                socket->flush();
+                answer(socket, reply);
                 socket->disconnectFromServer();
             });
         }
@@ -477,10 +535,18 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
         if (input.isEmpty()) fail(tr("Attach a file to import."));
         QSet<QUuid> before;
         for (const Layer &layer : document_->layers) before.insert(layer.id);
-        importImageFiles({input});
+        MainWindow::RawOverrides overrides;
+        if (args.contains(QStringLiteral("raw"))) {
+            const QJsonValue raw = args.value(QStringLiteral("raw"));
+            if (!raw.isObject()) fail(tr("Expected an object for raw."));
+            if (!RawImporter::matches(input)) fail(tr("The raw option requires a RAW image."));
+            overrides = [fields = raw.toObject()](const RawDevelopSettings &asShot, bool lens) { return rawSettings(asShot, lens, fields); };
+        }
+        QString problem;
+        importImageFiles({input}, std::nullopt, overrides, &problem);
         QJsonArray inserted;
         if (document_) for (const Layer &layer : document_->layers) if (!before.contains(layer.id)) inserted.append(layerJson(layer));
-        if (inserted.isEmpty()) fail(tr("No layer was imported into this tab."));
+        if (inserted.isEmpty()) fail(problem.isEmpty() ? tr("No layer was imported into this tab.") : problem);
         return result({{QStringLiteral("layers"), inserted}});
     }
     if (action == QLatin1String("save_project")) {
@@ -636,8 +702,12 @@ QJsonObject MainWindow::mcpRun(const QString &action, const QJsonObject &args, c
         const QJsonObject old = layer->adjustment;
         // As macOS merges, decodes and checks them (EditorAutomation.mergedAdjustment), naming the setting at fault.
         QString wrong;
-        const QJsonObject value = mergedSettings(populated(old), args.value(QStringLiteral("settings")).toObject(), QString(), wrong);
+        QJsonObject value = mergedSettings(populated(old), args.value(QStringLiteral("settings")).toObject(), QString(), wrong);
         if (!wrong.isEmpty()) fail(tr("Invalid setting for \"%1\".").arg(wrong));
+        // No threshold is no entry, so the project stays readable by versions from before there was one (mac bloomThreshold nil).
+        if (QJsonObject filter = value.value(QStringLiteral("filterLayerSettings")).toObject(); filter.value(QStringLiteral("bloomThreshold")) == QJsonValue(0.0)) {
+            filter.remove(QStringLiteral("bloomThreshold")); value.insert(QStringLiteral("filterLayerSettings"), filter);
+        }
         if (value.value(QStringLiteral("kind")) != old.value(QStringLiteral("kind"))) fail(tr("Invalid setting for \"kind\"."));
         if (!settingsProblem(value).isEmpty()) {
             const QString field = invalidField(value);

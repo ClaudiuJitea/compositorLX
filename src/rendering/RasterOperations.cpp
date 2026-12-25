@@ -16,11 +16,12 @@ extern "C" {
 #include <cstring>
 #include "LevelsPixels.h"
 #include "AdjustPixels.h"
-#include "ContentFill.h"
 #include "HealPixels.h"
+#include "DitherPixels.h"
 }
 
 #include <algorithm>
+#include <QColorSpace>
 #include <QJsonArray>
 #include <QtConcurrent/QtConcurrentMap>
 #include <vector>
@@ -571,11 +572,14 @@ QImage RasterOperations::adjustment(const QImage &image, const QJsonObject &sett
     }
     if (kind == QStringLiteral("Gaussian Blur")) {
         const double radius = settings.value(QStringLiteral("blurRadius")).toDouble(10.0);
-        return gaussianBlur(image, radius);
+        return pastEdges(image, int(std::ceil(3 * std::clamp(radius, .1, 250.))) + 6,
+                         [radius](const QImage &picture) { return gaussianBlur(picture, radius); });
     }
     if (kind == QStringLiteral("Motion Blur")) {
         const auto value = motionFromJson(settings);
-        return motionBlur(image, value.angle, value.distance);
+        // The canvas's edge pixels carry on past it, as the filter carries on a layer reaching that far (mac 3ceab24):
+        // there is nothing clear beyond the canvas to blur in.
+        return motionBlur(image, value.angle, value.distance, true);
     }
     if (kind == QStringLiteral("Add Noise")) {
         const auto value = noiseFromJson(settings);
@@ -643,13 +647,89 @@ QImage RasterOperations::vignette(const QImage &image, double amount, const QCol
     return result;
 }
 
-QImage RasterOperations::bloomGlow(const QImage &image, double amount, double radius)
+void RasterOperations::addGlow(QImage &image, const QImage &source, double sigma, double amount)
 {
+    const int shrink = std::max(1, int(std::floor(sigma / 4)));
+    const QImage small = shrink == 1 ? source : source.scaled(std::max(1, source.width() / shrink), std::max(1, source.height() / shrink),
+                                                              Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    QImage light = gaussianBlur(small, sigma / shrink);
+    if (light.size() != image.size()) light = light.scaled(image.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    light = light.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    if (light.isNull()) return;
+    dither_glow(image.bits(), light.constBits(), image.width(), image.height(), image.bytesPerLine(), float(amount));
+}
+
+// mac PixelFilter.bloom with a threshold: the lights are cut out by their brightness before they blur, so they still spill
+// onto dark neighbors, and the rest of each blur is filled with the pixel itself. Clear past the picture's edges.
+static QImage thresholdBloom(const QImage &image, double amount, double radius, double threshold)
+{
+    const bool hdr = DeepImage::isHDR(image);
+    const int pad = int(std::ceil(radius * 3)) + 2, width = image.width() + 2 * pad, height = image.height() + 2 * pad;
+    QImage picture(width, height, QImage::Format_RGBA32FPx4_Premultiplied);
+    if (picture.isNull()) return {};
+    picture.fill(Qt::transparent);
+    const QImage source = DeepImage::floating(image);
+    for (int y = 0; y < source.height(); ++y)
+        std::memcpy(picture.scanLine(y + pad) + qsizetype(pad) * 16, source.constScanLine(y), size_t(source.width()) * 16);
+    // Fade in over ten percentage points above the cutoff. At 100% keep white and HDR lights.
+    const double cutoff = std::min(.999, std::clamp(threshold, 0.0, 100.0) / 100), gain = 1 / std::min(.1, 1 - cutoff);
+    QImage lights(picture.size(), picture.format()), coverage(picture.size(), picture.format());
+    uchar *lightBits = lights.bits(), *coverBits = coverage.bits();
+    const qsizetype stride = lights.bytesPerLine();
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < height; ++y) {
+        const auto *in = reinterpret_cast<const float *>(picture.constScanLine(y));
+        auto *light = reinterpret_cast<float *>(lightBits + y * stride);
+        auto *cover = reinterpret_cast<float *>(coverBits + y * stride);
+        for (int x = 0; x < width * 4; x += 4) {
+            const float shown = float(std::clamp((0.2126 * in[x] + 0.7152 * in[x + 1] + 0.0722 * in[x + 2] - cutoff) * gain, 0.0, 1.0));
+            for (int c = 0; c < 4; ++c) light[x + c] = in[x + c] * shown;
+            cover[x] = cover[x + 1] = cover[x + 2] = shown;
+            cover[x + 3] = 1;
+        }
+    }
+    lights = DeepImage::floating(DeepImage::gaussianBlur(lights, radius));
+    coverage = DeepImage::floating(DeepImage::gaussianBlur(coverage, radius));
+    if (lights.isNull() || coverage.isNull()) return {};
+    const float strength = float(std::clamp(amount, 0.0, 100.0) / 50);
+    QImage out(image.size(), QImage::Format_RGBA32FPx4_Premultiplied);
+    if (out.isNull()) return {};
+    for (int y = 0; y < out.height(); ++y) {
+        const auto *in = reinterpret_cast<const float *>(source.constScanLine(y));
+        const auto *light = reinterpret_cast<const float *>(lights.constScanLine(y + pad)) + pad * 4;
+        const auto *cover = reinterpret_cast<const float *>(coverage.constScanLine(y + pad)) + pad * 4;
+        auto *to = reinterpret_cast<float *>(out.scanLine(y));
+        for (int x = 0; x < out.width() * 4; x += 4) {
+            for (int c = 0; c < 4; ++c) {
+                const float spread = std::max(in[x + c], light[x + c] + in[x + c] * (1 - cover[x]));
+                to[x + c] = in[x + c] + (spread - in[x + c]) * strength;
+            }
+            // A strong halo can fill a transparent gap: cap its coverage without clipping HDR light.
+            to[x + 3] = std::min(to[x + 3], 1.f);
+            if (!hdr) for (int c = 0; c < 3; ++c) to[x + c] = std::clamp(to[x + c], 0.f, to[x + 3]);
+        }
+    }
+    QImage result = image.depth() <= 32 ? out.convertToFormat(QImage::Format_RGBA64_Premultiplied).convertToFormat(QImage::Format_RGBA8888_Premultiplied)
+                                        : out.convertToFormat(image.format());
+    result.setColorSpace(image.colorSpace());
+    for (const auto &key : image.textKeys()) result.setText(key, image.text(key));
+    return result;
+}
+
+QImage RasterOperations::bloomGlow(const QImage &image, double amount, double radius, double threshold)
+{
+    if (std::isfinite(threshold) && threshold > 0) {
+        if (image.isNull() || !std::isfinite(amount) || amount <= 0 || !std::isfinite(radius) || radius <= 0) return image;
+        const QImage source = DeepImage::isDeep(image) ? image : image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+        radius = std::clamp(radius, .1, 150.0);
+        if (auto gpu = GpuOperations::bloom(source, amount, radius, DeepImage::isDeep(source), threshold); !gpu.isNull()) return gpu;
+        return thresholdBloom(source, amount, radius, threshold);
+    }
     if (auto gpu = GpuOperations::bloom(image,amount,radius,DeepImage::isDeep(image)); !gpu.isNull()) return gpu;
     if (DeepImage::isDeep(image)) {
         if (!std::isfinite(amount) || amount <= 0 || !std::isfinite(radius) || radius <= 0) return image;
         const QImage source = DeepImage::floating(image);
-        const QImage soft = DeepImage::gaussianBlur(source,std::clamp(radius,1.0,150.0));
+        const QImage soft = DeepImage::gaussianBlur(source,std::clamp(radius,.1,150.0));
         QImage out = source;
         const float gain = float(std::clamp(amount,0.0,100.0)/50);
         for (int y=0;y<out.height();++y) {
@@ -712,7 +792,7 @@ QImage RasterOperations::tonalContrast(const QImage &image, double amount, doubl
     QImage result = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     if (!std::isfinite(amount) || amount <= 0 || (shadows == 0 && midtones == 0 && highlights == 0)) return result;
 
-    const double rad = std::clamp(radius, 1.0, 100.0);
+    const double rad = std::clamp(radius, .1, 100.0);
     const QImage blurred = gaussianBlur(result, rad);
 
     adjust_tonal_contrast(result.bits(), blurred.constBits(),
@@ -864,20 +944,47 @@ QImage transposed(const QImage &image)
 // An even streak `reach` pixels either side along a line of `slope` rows per column (|slope| <= 1): every pixel takes
 // the average of the 2 * reach + 1 pixels on that line around it, those past the image counting as transparent. The
 // image is sheared so each line runs along one row, then averaged with running sums: constant work per pixel however
-// long the streak.
-QImage horizontalStreak(const QImage &source, double slope, int reach)
+// long the streak. `carry`: past the image its edge pixels carry on instead.
+// The shear's steps are counted from the document's column 0, `first` columns before the image's, so a filter that pads its
+// layer and an adjustment layer round them alike.
+QImage horizontalStreak(const QImage &source, double slope, int reach, bool carry, int first)
 {
+    const auto sheared = [slope, first, base = std::lround(slope * first)](int u) { return int(std::lround(slope * (u + first)) - base); };
     const int width = source.width(), height = source.height();
     QImage result(source.size(), source.format());
     result.fill(Qt::transparent);
     if (width < 1 || height < 1) return result;
+    uchar *bits = result.bits();
+    const qsizetype outStride = result.bytesPerLine();
     std::vector<int> shift(static_cast<size_t>(width));
     int lowest = 0, highest = 0;
     for (int u = 0; u < width; ++u) {
-        shift[size_t(u)] = int(std::lround(slope * u));
+        shift[size_t(u)] = sheared(u);
         lowest = std::min(lowest, shift[size_t(u)]); highest = std::max(highest, shift[size_t(u)]);
     }
     const double divisor = 2.0 * reach + 1;
+    if (carry) {
+        std::vector<int> along(size_t(width + 2 * reach));
+        for (int i = 0; i < int(along.size()); ++i) along[size_t(i)] = sheared(i - reach);
+        #pragma omp parallel
+        {
+            std::vector<qint64> sums((along.size() + 1) * 4);
+            #pragma omp for schedule(static)
+            for (int r = -highest; r < height - lowest; ++r) {
+                for (int i = 0; i < int(along.size()); ++i) {
+                    const uchar *pixel = source.constScanLine(std::clamp(r + along[size_t(i)], 0, height - 1)) + std::clamp(i - reach, 0, width - 1) * 4;
+                    for (int c = 0; c < 4; ++c) sums[size_t(i + 1) * 4 + c] = sums[size_t(i) * 4 + c] + pixel[c];
+                }
+                for (int u = 0; u < width; ++u) {
+                    const int v = r + shift[size_t(u)];
+                    if (v < 0 || v >= height) continue;
+                    uchar *out = bits + qsizetype(v) * outStride + u * 4;
+                    for (int c = 0; c < 4; ++c) out[c] = uchar(std::clamp(int(std::lround(double(sums[size_t(u + 2 * reach + 1) * 4 + c] - sums[size_t(u) * 4 + c]) / divisor)), 0, 255));
+                }
+            }
+        }
+        return result;
+    }
     std::vector<qint64> prefix(size_t(width + 1) * 4);
     // Sheared row r holds the pixels (u, r + shift(u)); every output pixel lies on exactly one of them.
     for (int r = -highest; r < height - lowest; ++r) {
@@ -905,13 +1012,31 @@ QImage horizontalStreak(const QImage &source, double slope, int reach)
 }
 } // namespace
 
-QImage RasterOperations::motionBlur(const QImage &image, double angleDegrees, double distance)
+QImage RasterOperations::pastEdges(const QImage &image, int room, const std::function<QImage(const QImage &)> &blur)
 {
-    if (DeepImage::isDeep(image)) return DeepImage::motionBlur(image, angleDegrees, distance);
+    const QImage source = DeepImage::canonical(image);
+    QImage wide(source.width() + 2 * room, source.height() + 2 * room, source.format());
+    if (source.isNull() || wide.isNull()) return blur(image);
+    wide.setColorSpace(source.colorSpace());
+    const qsizetype bytes = source.depth() / 8;
+    #pragma omp parallel for schedule(static)
+    for (int y = 0; y < wide.height(); ++y) {
+        const uchar *row = source.constScanLine(std::clamp(y - room, 0, source.height() - 1));
+        uchar *out = const_cast<uchar *>(wide.constScanLine(y));
+        for (int x = 0; x < room; ++x) std::copy_n(row, bytes, out + x * bytes);
+        std::copy_n(row, source.width() * bytes, out + room * bytes);
+        for (int x = room + source.width(); x < wide.width(); ++x) std::copy_n(row + (source.width() - 1) * bytes, bytes, out + x * bytes);
+    }
+    return blur(wide).copy(QRect(QPoint(room, room), source.size()));
+}
+
+QImage RasterOperations::motionBlur(const QImage &image, double angleDegrees, double distance, bool carryEdges, QPoint origin)
+{
+    if (DeepImage::isDeep(image)) return DeepImage::motionBlur(image, angleDegrees, distance, carryEdges, origin);
     const QImage source = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     if (!std::isfinite(angleDegrees) || !std::isfinite(distance) || distance <= 0) return source;
     angleDegrees = std::clamp(angleDegrees, -90.0, 90.0); distance = std::clamp(distance, 1.0, 2000.0);
-    if(auto gpu=GpuOperations::motion(source,angleDegrees,distance);!gpu.isNull())return gpu;
+    if(auto gpu=GpuOperations::motion(source,angleDegrees,distance,carryEdges,origin);!gpu.isNull())return gpu;
     // Photoshop smears evenly along the whole distance, counterclockwise from horizontal (y runs down here).
     const double radians = angleDegrees * 3.14159265358979323846 / 180.0;
     const double dx = std::cos(radians), dy = -std::sin(radians);
@@ -920,17 +1045,29 @@ QImage RasterOperations::motionBlur(const QImage &image, double angleDegrees, do
     const double major = horizontal ? dx : dy, minor = horizontal ? dy : dx;
     const int reach = std::max(0, int(std::lround(distance * std::abs(major) / 2)));
     const double slope = major == 0 ? 0 : minor / major;
-    if (horizontal) return horizontalStreak(source, slope, reach);
-    return transposed(horizontalStreak(transposed(source), slope, reach));
+    if (horizontal) return horizontalStreak(source, slope, reach, carryEdges, origin.x());
+    return transposed(horizontalStreak(transposed(source), slope, reach, carryEdges, origin.y()));
 }
 
-std::optional<QImage> RasterOperations::contentAwareFill(const QImage &image, const QImage &coverage)
+std::optional<QImage> RasterOperations::contentAwareFill(const QImage &image, const QImage &coverage, quint32 seed,
+                                                          const QVector<QRectF> &exclusions)
 {
     if (image.isNull() || coverage.size() != image.size()) return std::nullopt;
     QImage result = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     const QImage mask = coverage.convertToFormat(QImage::Format_Grayscale8);
-    const int status = content_fill(result.bits(), size_t(result.bytesPerLine()), mask.constBits(),
-                                    size_t(mask.bytesPerLine()), result.width(), result.height());
+    const int width = result.width(), height = result.height();
+    std::vector<uint8_t> excluded;
+    for (const QRectF &box : exclusions) {
+        const QRect area = QRectF(box.x() * width, box.y() * height, box.width() * width, box.height() * height)
+                               .toAlignedRect().intersected(result.rect());
+        if (area.isEmpty()) continue;
+        if (excluded.empty()) excluded.resize(size_t(width) * height);
+        for (int y = area.top(); y <= area.bottom(); ++y) std::fill_n(excluded.data() + size_t(y) * width + area.left(), area.width(), uint8_t(255));
+    }
+    // Multi-scale PatchMatch, the same engine as Spot Healing's Content-Aware mode, and texture synthesis for the margins of
+    // an extended picture (EdgeFill.c).
+    const int status = patch_fill_excluding(result.bits(), size_t(result.bytesPerLine()), mask.constBits(), size_t(mask.bytesPerLine()),
+                                            width, height, seed, excluded.empty() ? nullptr : excluded.data());
     return status == 1 ? std::optional<QImage>(result) : std::nullopt;
 }
 
@@ -1036,9 +1173,18 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
                                    CameraRawClipping clipping, double scale, quint32 seed,
                                    int visualizePointColor, bool sharpenMask)
 {
-    if (DeepImage::isDeep(image)) return DeepImage::through(image, [&](const QImage &low) { return cameraRaw(low, settingsIn, clipping, scale, seed, visualizePointColor, sharpenMask); }, true);
     if (image.isNull() || image.width() <= 0 || image.height() <= 0) return image;
     const CameraRawSettings settings = settingsIn.normalized();
+    // A 16-bit layer's pixels go through as they are, in one pass (mac 051a6e2). Not with the preview's own views (clipping,
+    // the sharpening mask), nor Geometry, which is drawn at 8 bits.
+    const bool sixteenBit = DeepImage::isDeep(image);
+    if (sixteenBit) {
+        if (settings.adjustsGeometry() || clipping != CameraRawClipping::None || sharpenMask)
+            return DeepImage::through(image, [&](const QImage &low) { return cameraRaw(low, settingsIn, clipping, scale, seed, visualizePointColor, sharpenMask); }, true);
+        if (settings.isIdentity() && visualizePointColor < 0) return image;
+        if (DeepImage::isHDR(image))
+            return DeepImage::normalizing(image, [&](const QImage &normal) { return cameraRaw(normal, settingsIn, clipping, scale, seed, visualizePointColor, sharpenMask); });
+    }
     if (settings.isIdentity() && clipping == CameraRawClipping::None && visualizePointColor < 0 && !sharpenMask) {
         return image;
     }
@@ -1060,29 +1206,48 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
         source = settings.geometry.apply(source);
     }
 
-    QImage result = source.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    const QImage::Format format = sixteenBit ? QImage::Format_RGBA64_Premultiplied : QImage::Format_RGBA8888_Premultiplied;
+    QImage result = source.convertToFormat(format);
     uint8_t *pixels = result.bits();
     const int width = result.width();
     const int height = result.height();
     const int stride = result.bytesPerLine();
 
+    using namespace CameraRawTables;
+    const Brightness measured = (settings.contrast != 0 || settings.highlights != 0) ? brightness(result) : Brightness{};
+    // Shadows adapts region by region, so it can't join the color table: the stages before it run, then it, then the rest.
+    const auto beforeShadows = settings.shadows != 0 ? compose(stages(settings, measured, Part::BeforeShadows)) : std::vector<float>{};
+    // It tells smooth areas from textured on the 8-bit picture, as the preview does: a 16-bit layer's 8-bit copy, through
+    // the same stages before it.
+    QImage shown;
+    if (sixteenBit && settings.shadows != 0) {
+        shown = DeepImage::dithered(result);
+        if (settings.adjustsCalibration())
+            adjust_camera_raw_calibration(shown.bits(), width, height, shown.bytesPerLine(), settings.calibration.shadowTint,
+                                          0, 0, 0, 0, 0, 0, static_cast<int>(settings.calibration.process));
+        if (!beforeShadows.empty())
+            adjust_camera_raw(shown.bits(), width, height, shown.bytesPerLine(), beforeShadows.data(), grid, 0);
+    }
+    const auto applyTable = [&](const std::vector<float> &table, int clippingMode) {
+        // macOS: the table on Metal (MetalCameraRawLookup) when it can, byte for byte the CPU's; the clipping overlay and
+        // 16-bit pixels stay on the CPU.
+        if (!sixteenBit && clippingMode == 0 && !table.empty() && GpuOperations::cameraRawLookup(result, table.data(), grid)) return;
+        (sixteenBit ? adjust_camera_raw_16 : adjust_camera_raw)(result.bits(), width, height, stride,
+                                                                table.empty() ? nullptr : table.data(), grid, clippingMode);
+    };
+
     // 1. Calibration
     if (clipping == CameraRawClipping::None && !sharpenMask && settings.adjustsCalibration()) {
-        adjust_camera_raw_calibration(pixels, width, height, stride,
+        (sixteenBit ? adjust_camera_raw_calibration_16 : adjust_camera_raw_calibration)(pixels, width, height, stride,
                                       settings.calibration.shadowTint,
                                       0, 0, 0, 0, 0, 0,
                                       static_cast<int>(settings.calibration.process));
     }
 
-    // Compose the measured stages once; Shadows measures neighboring pixels between the two halves.
-    using namespace CameraRawTables;
-    const Brightness measured = (settings.contrast != 0 || settings.highlights != 0) ? brightness(source) : Brightness{};
+    // Compose the measured stages once.
     if (settings.shadows != 0) {
-        const auto before = compose(stages(settings, measured, Part::BeforeShadows));
-        if (!before.empty() && !GpuOperations::cameraRawLookup(result, before.data(), grid))
-            adjust_camera_raw(result.bits(), width, height, stride, before.data(), grid, 0);
-        applyShadows(result, settings.shadows, pixelScale);
-        pixels = result.bits();
+        if (!beforeShadows.empty()) applyTable(beforeShadows, 0);
+        applyShadows(result, settings.shadows, pixelScale, shown);
     }
     auto table = compose(stages(settings, measured, settings.shadows != 0 ? Part::AfterShadows : Part::All));
     if (foldsColor && (settings.adjustsCurve() || settings.adjustsMixer() || settings.adjustsGrading())) {
@@ -1097,13 +1262,8 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
         colorStages.insert(colorStages.end(), grading.begin(), grading.end());
         camera_raw_compose_onto(table.data(), grid, colorStages.data(), int(colorStages.size()), size);
     }
-    // macOS: the table on Metal (MetalCameraRawLookup) when it can, byte for byte the CPU's; the clipping overlay
-    // stays on the CPU.
-    if (!table.empty() || mode != 0) {
-        if (mode != 0 || table.empty() || !GpuOperations::cameraRawLookup(result, table.data(), grid))
-            adjust_camera_raw(result.bits(), width, height, stride, table.empty() ? nullptr : table.data(), grid, mode);
-        pixels = result.bits();
-    }
+    if (!table.empty() || mode != 0) applyTable(table, mode);
+    pixels = result.bits();
 
     // 3. Curve, Mixer, Grading
     if (paintColor) {
@@ -1117,7 +1277,7 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
         const std::array<float, 12> grade{};
         const auto gradeTable = compose(gradingStages(settings.grading));
 
-        adjust_camera_raw_curve_color(pixels, width, height, stride,
+        (sixteenBit ? adjust_camera_raw_curve_color_16 : adjust_camera_raw_curve_color)(pixels, width, height, stride,
                                       luma.data(), redTable.data(), greenTable.data(), blueTable.data(),
                                       settings.curve.refineSaturation / 100.0, mixer.data(),
                                       static_cast<int>(settings.mixer.points.size()), points.constData(),
@@ -1130,7 +1290,7 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
     if (paintEffects) {
         if (settings.texture != 0.0 || settings.clarity != 0.0 || settings.dehaze != 0.0 ||
             settings.glow != 0.0 || settings.vignetteAmount != 0.0) {
-            adjust_camera_raw_effects(pixels, width, height, stride,
+            (sixteenBit ? adjust_camera_raw_effects_16 : adjust_camera_raw_effects)(pixels, width, height, stride,
                                       settings.texture, settings.clarity, settings.dehaze,
                                       settings.glow, static_cast<int>(settings.glowStyle),
                                       settings.glowRange, settings.glowSpread, settings.glowWarmth,
@@ -1140,7 +1300,7 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
                                       pixelScale);
         }
         if (settings.grainAmount > 0.0) {
-            adjust_grain(pixels, width, height, stride,
+            (sixteenBit ? adjust_grain_16 : adjust_grain)(pixels, width, height, stride,
                          settings.grainAmount, settings.grainKernelSize(),
                          settings.grainRoughness, seed, 0, 0, 1.0 / pixelScale);
         }
@@ -1156,7 +1316,7 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
                                                    pixelScale);
         } else {
             if (settings.adjustsOptics()) {
-                adjust_camera_raw_optics(pixels, width, height, stride,
+                (sixteenBit ? adjust_camera_raw_optics_16 : adjust_camera_raw_optics)(pixels, width, height, stride,
                                          settings.optics.removeChromaticAberration ? 1 : 0,
                                          settings.optics.enableLensProfile ? 1 : 0,
                                          settings.optics.profileDistortion,
@@ -1173,7 +1333,7 @@ QImage RasterOperations::cameraRaw(const QImage &image, const CameraRawSettings 
                                          pixelScale, exposureTables(), size);
             }
             if (settings.adjustsDetail()) {
-                adjust_camera_raw_detail(pixels, width, height, stride,
+                (sixteenBit ? adjust_camera_raw_detail_16 : adjust_camera_raw_detail)(pixels, width, height, stride,
                                          settings.detail.sharpenAmount,
                                          settings.detail.sharpenRadius,
                                          settings.detail.sharpenDetail,

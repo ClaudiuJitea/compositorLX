@@ -1,6 +1,6 @@
 # CompositorLX MCP
 
-AI apps that speak the Model Context Protocol (MCP), such as ChatGPT's Codex, Claude and Claude Code, can work in CompositorLX. They can open and make projects, add layers, text and shapes, paint, adjust, mask, preview, export and save. They work in the editor you see, in its normal undo history. This is the Linux port of macOS Compositor 1.9.3's MCP control, with the same 30 tools, arguments, errors and replies.
+AI apps that speak the Model Context Protocol (MCP), such as ChatGPT's Codex, Claude and Claude Code, can work in CompositorLX. They can open and make projects, add layers, text and shapes, paint, adjust, mask, preview, export and save. They work in the editor you see, in its normal undo history. This is the Linux port of macOS Compositor 2.2.1's MCP control, with the same 30 tools, arguments, errors and replies.
 
 ## Connect
 
@@ -30,7 +30,31 @@ The editor listens on that socket while it runs. Nothing is sent over a network,
 
 GIFs and videos import as animated layers. GIF frames and timing have their own tools. Movies stay linked to their original files.
 
-Compositor refuses edits while a panel or dialog is open. Some imports, such as RAW development and Photoshop files with conversions, need you in the app. If a call times out (90 seconds; `--timeout` sets 5–300), check the project before trying again.
+Compositor refuses edits while a panel or dialog is open, and says why. Some imports, such as Photoshop files with conversions, need you in the app. If a call times out (90 seconds; `--timeout` sets 5–300), the answer says whether the editor had picked the request up. If it had, check the project before trying again.
+
+## Unattended RAW import
+
+Without `raw`, `import_media` opens a RAW file in the usual Develop sheet for you to finish. With `"raw": {}` it skips the sheet and uses the camera's as-shot settings, and any field in it overrides one of them. This raises exposure by 0.3 EV and sets Boost to 0.95:
+
+```json
+{
+  "project_id": "b9fa0039-c316-414d-a2ce-dafcb968037a",
+  "path": "/home/me/Photos/DSC_1234.NEF",
+  "raw": { "exposure": 0.3, "boost": 0.95 }
+}
+```
+
+The result is a full-resolution 16-bit layer. For several files, call it once for each.
+
+| Field | Accepted values |
+| --- | --- |
+| `exposure` | −3 to 3 EV |
+| `temperature` | 2000 to 12000 K |
+| `tint` | −150 to 150 |
+| `boost`, `noise_reduction` | 0 to 1 |
+| `lens_correction`, `highlight_recovery` | `true` or `false` |
+
+A field that is out of range or that the file doesn't support is refused with an error naming it. So is `raw` on a file that isn't RAW. Lens correction needs an installed Lensfun profile for the camera and lens.
 
 ## Linux differences
 

@@ -161,6 +161,13 @@ void ShortcutManager::loadFromSettings()
         }
     }
 
+    // Named as on macOS since 1.2.1.
+    for (const auto &[old, now] : {std::pair{"Menus:Proof Colors", "Menus:CMYK Proof Colors"}, std::pair{"Menus:Gamut Warning", "Menus:CMYK Gamut Warning"}})
+        if (const auto it = loaded.constFind(QLatin1String(old)); it != loaded.cend()) {
+            loaded.insert(QLatin1String(now), it.value());
+            loaded.remove(QLatin1String(old));
+        }
+
     if (validate(loaded).isEmpty()) {
         overrides_ = loaded;
     }
@@ -437,8 +444,9 @@ void ShortcutManager::initDefinitions()
     addEntry(QStringLiteral("Search Commands"),QStringLiteral("Menus"),QKeySequence(Qt::CTRL|Qt::Key_F));
     addEntry(QStringLiteral("Toggle Fullscreen"),QStringLiteral("Menus"),QKeySequence(Qt::Key_F));
     addEntry(QStringLiteral("Last Filter"),QStringLiteral("Menus"),QKeySequence(Qt::CTRL|Qt::ALT|Qt::Key_F));
-    addEntry(QStringLiteral("Proof Colors"),QStringLiteral("Menus"),QKeySequence(Qt::CTRL|Qt::Key_Y));
-    addEntry(QStringLiteral("Gamut Warning"),QStringLiteral("Menus"),QKeySequence(Qt::CTRL|Qt::SHIFT|Qt::Key_Y));
+    // No key by default, as on macOS, so they aren't hit by mistake (Ctrl+Y redoes in many Linux apps).
+    addEntry(QStringLiteral("CMYK Proof Colors"), QStringLiteral("Menus"), QKeySequence());
+    addEntry(QStringLiteral("CMYK Gamut Warning"), QStringLiteral("Menus"), QKeySequence());
     addEntry(QStringLiteral("Camera Raw Filter"), QStringLiteral("Menus"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
     addEntry(QStringLiteral("Feather Selection"), QStringLiteral("Menus"), QKeySequence(Qt::SHIFT | Qt::Key_F6));
     addEntry(QStringLiteral("Show Menu Bar"), QStringLiteral("Menus"), QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_M));

@@ -2,6 +2,7 @@
 // what is actually drawn.   QT_QPA_PLATFORM=offscreen ui_snapshot <output-dir> [device-pixel-ratio]
 #include "core/EditorSession.h"
 #include "ui/EditorStyle.h"
+#include "ui/CanvasWidget.h"
 #include "ui/MainWindow.h"
 
 #include <QApplication>
@@ -117,7 +118,8 @@ int main(int argc, char **argv)
     for (const Layer &layer : s.document()->layers) if (layer.name == QLatin1String("Sky")) { s.selectLayer(layer.id); s.selectMaskTarget(false); break; }
     s.deselect();
     window.syncDocumentViews();
-    const char *dialogs[] = {"commandGridSettings", "commandColorRange", "cmdDither", "cmdLensEffects", "cmdLevels", "cmdCurves", "cmdHueSaturation", "cmdGaussianBlur", "cmdCameraRaw", "cmdBlackWhite", "cmdCanvasSize", "cmdImageSize"};
+    const char *dialogs[] = {"commandGridSettings", "commandColorRange", "cmdDither", "cmdLensEffects", "cmdLevels", "cmdCurves", "cmdHueSaturation", "cmdGaussianBlur", "cmdCameraRaw", "cmdBlackWhite", "cmdCanvasSize", "cmdImageSize",
+                             "commandExportAs", "cmdBloom"};
     for (const char *name : dialogs) {
         QAction *action = window.findChild<QAction *>(QLatin1String(name));
         if (!action) { qWarning() << "no action" << name; continue; }
@@ -132,6 +134,61 @@ int main(int argc, char **argv)
         });
         action->trigger();
         QApplication::processEvents();
+    }
+    // Panels found by their menu item's words: the filters of Compositor 1.9.4 to 2.2, and Content-Aware Fill over a selection.
+    for (const auto &[text, name] : {std::pair{"Pixelate…", "pixelate"}, {"Retro Print…", "retro-print"}, {"Content-Aware Fill…", "content-aware-fill"}}) {
+        QAction *action = nullptr;
+        for (QAction *candidate : window.findChildren<QAction *>()) if (candidate->text() == QString::fromUtf8(text)) { action = candidate; break; }
+        if (!action) { qWarning() << "no action" << text; continue; }
+        if (qstrcmp(name, "content-aware-fill") == 0) { s.setRectangularSelection(QRect(500, 300, 200, 150)); window.syncDocumentViews(); }
+        QTimer::singleShot(1200, [&, name] {
+            for (QWidget *top : QApplication::topLevelWidgets())
+                if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible()) {
+                    QTest::qWait(400);
+                    dialog->grab().save(QDir(out).filePath(QStringLiteral("dialog-") + QLatin1String(name) + QStringLiteral(".png")));
+                    window.grab().save(QDir(out).filePath(QStringLiteral("canvas-") + QLatin1String(name) + QStringLiteral(".png")));
+                    dialog->reject();
+                }
+        });
+        action->trigger();
+        QApplication::processEvents();
+    }
+    s.deselect(); window.syncDocumentViews();
+    // Settings › Filters, and the Camera Raw panel's presets.
+    QTimer::singleShot(600, [&] {
+        if (auto *dialog = qobject_cast<QDialog *>(QApplication::activeModalWidget())) {
+            dialog->grab().save(QDir(out).filePath(QStringLiteral("settings-filters.png")));
+            dialog->reject();
+        }
+    });
+    window.showSettings(2);
+    // The Move tool's Warp, one point dragged, and the Crop tool's perspective corners.
+    if (auto *canvas = window.findChild<CanvasWidget *>()) {
+        if (0 < buttons.size()) buttons.at(0)->click();
+        canvas->beginWarp();
+        QApplication::processEvents();
+        const QPoint middle = canvas->canvasRect().center().toPoint(), third(int(canvas->canvasRect().width() / 6), int(canvas->canvasRect().height() / 6));
+        QTest::mousePress(canvas, Qt::LeftButton, {}, middle - third);
+        QTest::mouseMove(canvas, middle - third + QPoint(-20, -20));
+        QTest::mouseMove(canvas, middle - third + QPoint(-60, -50));
+        QTest::mouseRelease(canvas, Qt::LeftButton, {}, middle - third + QPoint(-60, -50));
+        grab(QStringLiteral("canvas-warp"));
+        canvas->resetWarp();
+        QTest::keyClick(canvas, Qt::Key_Escape);
+        if (4 < buttons.size()) buttons.at(4)->click();
+        if (auto *ratio = window.findChild<QComboBox *>(QStringLiteral("cropRatio"))) {
+            const int perspective = ratio->findText(QStringLiteral("Perspective"), Qt::MatchStartsWith);
+            if (perspective < 0) qWarning() << "no Perspective ratio";
+            else { ratio->setCurrentIndex(perspective); emit ratio->activated(perspective); }
+        }
+        const QRectF full = canvas->canvasRect();
+        QTest::mousePress(canvas, Qt::LeftButton, {}, full.center().toPoint() - QPoint(200, 120));
+        QTest::mouseMove(canvas, full.center().toPoint());
+        QTest::mouseMove(canvas, full.center().toPoint() + QPoint(200, 120));
+        QTest::mouseRelease(canvas, Qt::LeftButton, {}, full.center().toPoint() + QPoint(200, 120));
+        grab(QStringLiteral("canvas-perspective-crop"));
+        QTest::keyClick(canvas, Qt::Key_Escape);
+        if (0 < buttons.size()) buttons.at(0)->click();
     }
     // Curves' color channels (mac 37ff76d): Red with its curve bent, then RGB showing the changed red curve behind.
     if (QAction *curves = window.findChild<QAction *>(QStringLiteral("cmdCurves"))) {
@@ -163,7 +220,7 @@ int main(int argc, char **argv)
     if (QAction *progressive = window.findChild<QAction *>(QStringLiteral("cmdProgressiveBlur")); progressive && progressive->isEnabled()) {
         QTimer::singleShot(1200, [&] {
             for (QWidget *top : QApplication::topLevelWidgets())
-                if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible() && dialog->objectName() == QLatin1String("progressiveBlurDialog")) {
+                if (auto *dialog = qobject_cast<QDialog *>(top); dialog && dialog->isVisible() && dialog->objectName() == QLatin1String("filterLayerDialog")) {
                     QTest::qWait(300);
                     window.grab().save(QDir(out).filePath(QStringLiteral("canvas-progressive-line.png")));
                     dialog->reject();

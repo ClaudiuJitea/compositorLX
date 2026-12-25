@@ -1,8 +1,8 @@
-# CompositorLX project formats 1–24
+# CompositorLX project formats 1–25
 
 The schema reference is Compositor's `docs/project-format.md`. A `.comp` project is a directory containing `manifest.json` and `images/` assets. Layers are stored bottom to top. The working space is sRGB; layer transforms and optional text, shapes, effects, masks, and adjustment metadata stay separate from source pixels.
 
-CompositorLX reads versions 1–24 and 27, as the macOS app does (27 was written by builds of the macOS GIF branch; it is read as 17, so it cannot carry a movie or a Fill effect, and is saved again as 17). Any other version is refused with "This project uses format version N. This app supports versions 1–24 and 27." Existing projects keep their version until an edit requires a later feature. Version promotion belongs to the edit's undo step. Saving does not silently discard unsupported metadata.
+CompositorLX reads versions 1–25 and 27, as the macOS app does (27 was written by builds of the macOS GIF branch; it is read as 17, so it cannot carry a movie or a Fill effect, and is saved again as 17). Any other version is refused with "This project uses format version N. This app supports versions 1–25 and 27." Existing projects keep their version until an edit requires a later feature. Version promotion belongs to the edit's undo step. Saving does not silently discard unsupported metadata.
 
 | Version | Added capability |
 | --- | --- |
@@ -15,6 +15,14 @@ CompositorLX reads versions 1–24 and 27, as the macOS app does (27 was written
 | 15 | Line patterns and caps |
 | 16 | Progressive Blur, Bloom / Glow and RGB Split filter layers |
 | 17 | GIF sources, editable frames, timing and geometry |
+| 18 | Vignette, Lens Effects and Tonal Contrast filter layers |
+| 19 | Sharpen filter layers |
+| 20 | Prism's Fringe |
+| 21 | Reduce Noise filter layers |
+| 22 | Inside strokes on rectangles and ellipses |
+| 23 | Movie layers |
+| 24 | The Fill layer effect |
+| 25 | Bloom / Glow's Threshold |
 
 Versions 1–11 cannot contain 16-bit PNG layers. Versions 1–12 cannot contain EXR layers. Versions 1–13 cannot enable shape smoothing. Missing or false smoothing retains circular corners. Masks are written as 8-bit PNGs. HDR layer values are extended sRGB, with white at 1; EXR storage converts to linear light. An EXR with no values above white can load as a 16-bit layer.
 
@@ -26,7 +34,7 @@ Synthetic fixtures and programmatic round trips verify the Linux reader/writer. 
 
 Saves may include `QuickLook/Preview.jpg`, the flattened canvas over white, at most 1024 pixels on the long side. This is optional derived data and is ignored when loading the editable document. Preview generation is skipped for canvases larger than 50 megapixels, matching upstream.
 
-## Formats 15–17
+## Formats 15–25
 
 Version 15 lets a line carry `lineStyle` (`Solid`, `Dashed`, `Long Dash` or `Dotted`, with dashes measured in multiples of the line's width) and `lineCap` (`Square` or `Round`, applied to the line's ends and to every dash and dot) in its `shape` style. Missing means solid with round caps, as every line was before version 15 (new lines start square-capped); other shape kinds cannot carry them. Files declaring 1–14 cannot contain them, and older app builds reject v15 rather than failing to read the unknown values.
 
@@ -46,6 +54,8 @@ Version 22 lets a rectangle or ellipse carry an inside stroke on its `shape` sty
 
 Version 23 adds an optional movie link with a read-only sandbox bookmark, duration and playhead in seconds. The layer image stores the selected frame. Relinking restores scrubbing when the original movie is unavailable.
 
-On Linux, a movie layer's `bookmark` names the movie's path in the same `book` layout macOS uses (the path components under key `0x1004`), without a sandbox scope. CompositorLX reads the path out of a bookmark either app wrote; macOS can't open a bookmark without its scope, and offers Relink for it, as it does for a movie that has moved. A version 23 or 24 manifest may carry `movie`, on a layer with an image, not a folder or a GIF, with `duration` above 0 and `seconds` within it.
+On Linux, a movie layer's `bookmark` names the movie's path in the same `book` layout macOS uses (the path components under key `0x1004`), without a sandbox scope. CompositorLX reads the path out of a bookmark either app wrote; macOS can't open a bookmark without its scope, and offers Relink for it, as it does for a movie that has moved. A manifest of version 23 or later (but not 27) may carry `movie`, on a layer with an image, not a folder or a GIF, with `duration` above 0 and `seconds` within it.
 
 Version 24 adds a `fill` record to a layer's `effects`: `opacity` (0–1) and the optional `enabled` every effect has. It fades the layer's own pixels to that opacity and leaves its other effects as they are, as Photoshop's Fill opacity does: a color overlay, inner glow and inner shadow stay at their own strength, kept to the layer's shape, so at 0 only the effects show. Files declaring versions 1–23 (or 27) cannot contain it, and older app builds reject v24 rather than drawing the pixels the fill hides. LX writes 24 only when a fill is present (adding one is the edit that raises the version); other projects keep their version.
+
+Version 25 adds an optional `bloomThreshold` (0–100) to `filterLayerSettings`, for `Bloom / Glow` layers. Raising it limits the glow to brighter sources. Missing means 0, which draws existing layers as before. Files declaring versions 1–24 cannot contain it, and older app builds reject v25. LX writes 25 only when a layer has a threshold.

@@ -20,6 +20,8 @@
 namespace compositor {
 
 class CanvasWidget;
+class CameraRawPresetMenu;
+class PanelUndo;
 class AsyncImagePreview;
 
 class ScopeWidget final : public QWidget {
@@ -67,6 +69,9 @@ public:
     [[nodiscard]] CameraRawSettings renderSettings() const;
     std::array<QPushButton *,10> sectionResetButtons_{};
     void setSettings(const CameraRawSettings &settings);   // loads every control, as Reset does
+    // Sets every slider to a saved look. One saved with White Balance › Auto balances this image again.
+    void applyPreset(CameraRawSettings settings);
+    [[nodiscard]] PanelUndo *undoSteps() const { return undo_; }
     enum class Probe { None, PointColor, Defringe, CurveTarget, MixerTarget, Guide };
     void setProbe(Probe probe);
     [[nodiscard]] Probe probe() const { return probe_; }
@@ -83,6 +88,8 @@ protected:
 
 private:
     AsyncImagePreview *previewJobs_ = nullptr;
+    PanelUndo *undo_ = nullptr;
+    CameraRawPresetMenu *presets_ = nullptr;
     void setupUi();
     QWidget *createLightTab();
     QWidget *createColorTab();

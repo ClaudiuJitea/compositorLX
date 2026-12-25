@@ -6,94 +6,146 @@
 
 <p align="center">
   <b>A native Linux image compositor</b> with layers, masks, movies and Photoshop-style tools.<br>
-  Qt 6 port of <a href="https://github.com/robbietilton/Compositor">Compositor</a> for macOS. Free, local, and built for compositing.
+  The Linux port of <a href="https://github.com/robbietilton/Compositor">Compositor</a> for macOS, in C++ and Qt 6. Free, open source, and everything runs on your own computer.
 </p>
 
 <p align="center">
-  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-0.9.3.1-blue"></a>
+  <a href="https://github.com/ClaudiuJitea/compositorLX/releases"><img alt="Version" src="https://img.shields.io/badge/version-1.2.1-blue"></a>
   <img alt="License" src="https://img.shields.io/badge/license-MIT-5b8def">
   <img alt="Qt" src="https://img.shields.io/badge/Qt-6.5+-41CD52">
   <img alt="Platform" src="https://img.shields.io/badge/platform-Linux%20x86__64-orange">
 </p>
 
 <p align="center">
+  <a href="#install">Install</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#compatibility-with-the-mac-app">Mac compatibility</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="https://github.com/ClaudiuJitea/compositorLX/releases">Releases</a>
+</p>
+
+<p align="center">
   <img src="docs/screenshots/volumetric-light.jpg" alt="CompositorLX with the Volumetric Light panel casting sunbeams through a bluebell forest" width="920">
 </p>
 
-## What's new
+## Install
 
-**0.9.3.1: a full parity audit against macOS Compositor 1.9.3.**
-- **Export As › GIF plays the animation** as it will be saved, with play/pause and the file size.
-- **Automatic update checks**, once a day, with what's new, Remind Me Later and Skip This Version. Turn them off in Settings › Updates.
-- **Place points on the canvas**: drag RGB Split's center and Progressive Blur's line in their adjustment-layer panels.
-- **Every color picker samples the canvas**: Gradient Map, Vignette, Rim Light, Volumetric Light, Dither, shapes and layer effects.
-- **Expand, Contract and Feather** open a floating panel with an Amount slider.
-- Fixes: MCP adjustment settings are checked and errors name the field, as on macOS; a panel's undo no longer takes Ctrl+Z from text fields; arrow keys step every panel field by macOS's amounts; Grid Settings floats.
-- For agents and scripts: [writing `.comp` projects](docs/writing-comp-files.md).
+Download the AppImage or the Debian package from the [latest release](https://github.com/ClaudiuJitea/compositorLX/releases/latest).
 
-**0.9.3: synced with macOS Compositor 1.9.3.**
-- **MCP control.** AI apps such as ChatGPT's Codex, Claude and Claude Code can work in the editor you see: make and open projects, add layers, text and shapes, paint, adjust, mask, preview, export and save, all in the normal undo history. Turn it on in the new **Edit › Settings…** and connect each app with one click ([how it works](docs/mcp.md)).
-- **Pen and Pencil brushes.** The Pen lays tapered ink that thins with speed (and follows pen pressure). The Pencil draws graphite on paper grain and builds up as you go over it.
-- **Fill as a layer effect.** Fade a layer's own pixels and keep its stroke, glow and shadow, so you can make outlined or glowing text. Photoshop files bring their layer effects with them.
-- **Export as WebP**, lossy or lossless, with transparency.
-- **16-bit Photoshop files** import at 16 bits, including ZIP-compressed channels. Layered PSD export uses less memory.
-- **Curves** colors each channel, and **Reset all** resets every channel. A filter's panel has its own undo (Ctrl+Z).
-- Up and Down arrows step every number field (Shift steps by ten), a crosshair while placing a light, and a lighter light theme.
+```sh
+# AppImage: everything bundled
+chmod +x CompositorLX-1.2.1-x86_64.AppImage
+./CompositorLX-1.2.1-x86_64.AppImage
 
-<p align="center">
-  <img src="docs/screenshots/fill-effect.jpg" alt="Outlined, glowing text over an aurora: a text layer with Fill at 0%, a stroke and an outer glow, with the Effects panel open on Fill" width="920">
-</p>
+# Debian / Ubuntu: use apt, which installs the libraries it needs (dpkg -i doesn't)
+sudo apt install ./compositorlx_1.2.1_amd64.deb
+```
 
-<p align="center">
-  <img src="docs/screenshots/mcp-settings.jpg" alt="A pen and pencil sketch drawn through MCP, with Settings › General showing Allow MCP control and Connect buttons for ChatGPT, Claude and Claude Code" width="920">
-</p>
+| Requirement | |
+| --- | --- |
+| System | 64-bit x86 Linux with glibc 2.43 or newer (Ubuntu 26.04). Older systems can [build from source](#build-from-source). |
+| Graphics | A Vulkan driver is optional. Without one, the CPU renders everything. |
 
-**0.7.6.4: an Ubuntu theme and a complete light theme.**
-- View › Theme › Ubuntu: Ubuntu's grays, rounded menus with a gray highlight, and orange pill-shaped OK and Save buttons.
-- The light theme now reaches the rulers, the Levels, Curves and Camera Raw graphs, and the checkerboard behind layer thumbnails.
+Check a download with `sha256sum --check SHA256SUMS --ignore-missing`.
 
-**0.7.6: synced with macOS Compositor 1.7.6.**
-- **Movie layers.** Import MOV and MP4 files, play them with sound, scrub them on the canvas, grab any frame as a still layer, and relink a moved movie. Projects link to the movie instead of copying it.
-- **Softer brushes** at low hardness.
-- **A compact GIF timeline** with a frame scrubber.
-- **Solid toolbar pills** and clearer project tabs.
+## What's new in 1.2.1
+
+Synced with macOS Compositor 2.2.1.
+
+- **Warp** bends a layer with a mesh of points, curve handles and pins.
+- **Perspective Crop** straightens something photographed at an angle from its four corners.
+- **Pixelate** and **Retro Print** filters, and a brightness Threshold for Bloom / Glow.
+- **Content-Aware Fill** continues textures past the picture's edge and can leave areas out.
+- **Camera RAW** files become 16-bit layers. White balance, exposure and tone are rewritten, and the sliders respond at once.
+- **Camera Raw presets** save a look and apply it to other pictures.
+- **MOV export** for documents with a movie layer, with its sound.
+- **Filter previews** stay quick on large pictures, and Settings chooses which filters the menus list.
 
 <p align="center">
-  <img src="docs/screenshots/movie-layers.jpg" alt="A movie layer scrubbed to 3 seconds on the canvas, with the movie bar under it and MOV in the Layers panel" width="920">
+  <img src="docs/screenshots/warp.jpg" alt="A photo of a red maple leaf bent with the Move tool's Warp, its mesh of points and curve handles over the canvas" width="920">
 </p>
+
+[Everything that changed, and the fixes](docs/UPSTREAM_SYNC_2.2.1.md) · [Earlier releases](https://github.com/ClaudiuJitea/compositorLX/releases)
 
 ## Features
 
-- **Layers**: folders, 24 blend modes, clipping, layer and folder masks, layer styles (including Fill), live adjustment and filter layers, Align and Distribute.
-- **Transforms**: non-destructive move, scale, rotate, flip and distort, with snapping, rulers, guides and on-canvas distances.
-- **Shapes and text**: editable rectangles, ellipses and lines, and inline text with per-letter fonts and colors.
-- **Selections**: marquee, lasso, magic wand, Color Range and content-aware fill.
-- **Painting**: airbrush, pen and pencil brushes, eraser, healing, clone, smudge, blur, Liquify, gradients and pen pressure.
-- **Adjustments and filters**: Levels, Curves, Hue/Saturation, a full Camera Raw filter, blurs, Sharpen, Reduce Noise, Lens Effects, **Rim Light**, **Volumetric Light** and more, most as adjustment layers. **Remove Background** and depth run on local AI models.
-- **GIFs and movies**: animated GIF layers with a frame timeline, and GIF export that plays the file before it is saved. MOV/MP4 movie layers with playback and scrubbing.
-- **Files**: `.comp` projects shared with the macOS app, PSD import (8- and 16-bit, with layer effects) and layered PSD export, SVG, PDF, Camera RAW, HEIC, WebP import and export, EXR, PNG, JPEG and TIFF. 16-bit, HDR and CMYK.
-- **Fast**: a Vulkan renderer for the canvas and filters, with every CPU core as fallback ([GPU notes](docs/GPU_ROLLOUT.md)).
-- **AI apps**: MCP control for ChatGPT's Codex, Claude and Claude Code ([docs](docs/mcp.md)), or agents and scripts writing `.comp` projects that update live on the canvas ([how](docs/writing-comp-files.md)).
-- **Linux-native**: dark, light, Ubuntu or system theme, HiDPI, Wayland, custom shortcuts, Search Commands (Ctrl+F), and a daily update check you can turn off in Settings.
+| | |
+| --- | --- |
+| **Layers** | Folders, 24 blend modes, clipping, layer and folder masks, layer styles, live adjustment and filter layers, Align and Distribute |
+| **Transforms** | Non-destructive move, scale, rotate, flip and distort, mesh Warp, Perspective Crop, snapping, rulers and guides |
+| **Selections** | Marquee, lasso, magic wand, Color Range, Select Subject, Content-Aware Fill |
+| **Painting** | Airbrush, pen and pencil brushes with pen pressure, eraser, healing, clone, smudge, blur, Liquify, gradients |
+| **Shapes and text** | Editable rectangles, ellipses and lines. Text edited on the canvas, with fonts and colors per letter |
+| **Color** | Levels, Curves, Hue/Saturation, Color Balance, Gradient Map, and a Camera Raw filter with presets |
+| **Filters** | Blurs, Sharpen, Reduce Noise, Lens Effects, Rim Light, Volumetric Light, Dither, Pixelate, Retro Print and more, most also as adjustment layers |
+| **Motion** | Animated GIF layers with a timeline. MOV and MP4 movie layers with sound. GIF and MOV export |
+| **Depth and color space** | 8-bit, 16-bit and HDR documents, ICC profiles, CMYK |
+| **Performance** | Vulkan rendering for the canvas and many filters, with a multi-core CPU fallback |
+| **Desktop** | Dark, light, Ubuntu and system themes, HiDPI, Wayland, custom shortcuts, Search Commands (Ctrl+F) |
+
+<p align="center">
+  <img src="docs/screenshots/retro-print.jpg" alt="A maple leaf as halftone dots, with the Retro Print panel's Dot Size, Ink, Grain, Color Separation, Distress and Glow sliders" width="920">
+</p>
 
 <p align="center">
   <img src="docs/screenshots/new-filters.jpg" alt="Before and after: Volumetric Light adds sunbeams and haze to a forest path; Rim Light catches the edges of a red maple leaf" width="920">
 </p>
 
-## Install
+<p align="center">
+  <img src="docs/screenshots/fill-effect.jpg" alt="Outlined, glowing text over an aurora: a text layer with Fill at 0%, a stroke and an outer glow, with the Effects panel open on Fill" width="920">
+</p>
 
-Download the [AppImage or Debian package](https://github.com/ClaudiuJitea/compositorLX/releases/latest). Both need glibc 2.43 or newer (Ubuntu 26.04).
+### File formats
 
-```sh
-# AppImage: everything bundled
-chmod +x CompositorLX-0.9.3.1-x86_64.AppImage
-./CompositorLX-0.9.3.1-x86_64.AppImage
+| | Open | Save |
+| --- | :---: | :---: |
+| Compositor project (`.comp`) | ✓ | ✓ |
+| Photoshop (`.psd`), 8- and 16-bit, layered | ✓ | ✓ |
+| PNG, JPEG, TIFF, WebP | ✓ | ✓ |
+| OpenEXR | ✓ | HDR documents |
+| PDF | ✓ | ✓ |
+| GIF, animated | ✓ | ✓ |
+| Movies: MOV | ✓ | ✓ |
+| Movies: MP4 | ✓ | |
+| Camera RAW, HEIC, SVG | ✓ | |
 
-# Debian / Ubuntu: use apt, which installs the libraries it needs (dpkg -i doesn't)
-sudo apt install ./compositorlx_0.9.3.1_amd64.deb
-```
+### Works with AI apps
 
-A Vulkan driver is optional; without one the CPU renders everything. Verify downloads with `sha256sum --check SHA256SUMS`.
+ChatGPT's Codex, Claude and Claude Code can work in the editor you see, through MCP: add layers, text and shapes, paint, adjust, mask, preview and export, all in the normal undo history. It is off until you turn it on in **Edit › Settings**, which connects each app with one click. [How it works](docs/mcp.md)
+
+<p align="center">
+  <img src="docs/screenshots/mcp-settings.jpg" alt="A pen and pencil sketch drawn through MCP, with Settings › General showing Allow MCP control and Connect buttons for ChatGPT, Claude and Claude Code" width="920">
+</p>
+
+### Private by design
+
+Pictures never leave your computer. Remove Background and depth run on bundled local models. The only automatic connection is a daily update check, which sends nothing but the app's version and can be turned off in Settings.
+
+## Compatibility with the Mac app
+
+CompositorLX follows the Mac app release by release, one major version behind: LX 1.2.1 matches Compositor 2.2.1. Both use the same `.comp` format, and the painting, healing and mesh kernels are the Mac's own C code.
+
+Some parts of macOS don't exist on Linux, so these results are close rather than identical:
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Camera RAW | Apple's RAW engine | LibRaw, with a tone curve measured from cameras' own pictures |
+| Remove Background | Apple Vision | U²-Net |
+| Text | Core Text | Qt with HarfBuzz and FreeType. The same fonts must be installed |
+| Filters | Core Image and Metal | The same formulas on Vulkan and the CPU |
+
+The port is checked against the Mac app's source code and tests. It has not been compared side by side on a Mac, and it has been run on Intel graphics and software Vulkan, but not yet on AMD or NVIDIA. [The full list of differences](docs/UPSTREAM_SYNC_2.2.1.md#linux-differences)
+
+## Documentation
+
+| | |
+| --- | --- |
+| [MCP control](docs/mcp.md) | Connecting AI apps, and the tools they get |
+| [Writing `.comp` files](docs/writing-comp-files.md) | Building projects from scripts, updated live on the canvas |
+| [Project format](docs/project-format.md) | What is inside a `.comp` project |
+| [GPU rendering](docs/GPU_ROLLOUT.md) | What runs on Vulkan, settings and fallbacks |
+| [Sync with 2.2.1](docs/UPSTREAM_SYNC_2.2.1.md) · [1.9.3](docs/UPSTREAM_SYNC_1.9.3.md) | What was ported, what differs, how it was checked |
 
 ## Build from source
 
@@ -108,22 +160,11 @@ ctest --test-dir build
 ./build/compositor-lx
 ```
 
-The first configure downloads a checksum-pinned ONNX Runtime and the U²-Net model. `./packaging/build-packages.sh` builds the AppImage and `.deb`.
+The first configure needs a network connection: it downloads a checksum-pinned ONNX Runtime and the U²-Net model. `./packaging/build-packages.sh` builds the AppImage and `.deb`, and runs the test suites on the way.
 
-## Version history
+## Contributing
 
-- **0.9.3.1**: full parity audit. Animated GIF export preview, automatic update checks, points placed on the canvas, canvas sampling in every color picker, the floating Amount panel, MCP and panel fixes ([details](docs/UPSTREAM_SYNC_1.9.3.md)).
-- **0.9.3**: macOS 1.9.3 sync. MCP control and Settings, Pen and Pencil, the Fill effect and PSD layer effects, WebP export, 16-bit PSD import ([details](docs/UPSTREAM_SYNC_1.9.3.md)).
-- **0.7.6.4**: Ubuntu theme; the light theme reaches rulers, graphs and thumbnails.
-- **0.7.6.3**: live distort, sharp distorted text, Type bar color swatch and Edit Text.
-- **0.7.6.2**: smooth painting on large pictures, working tool shortcuts, a new eyedropper.
-- **0.7.6.1**: UI polish: slim sliders, flat controls, smaller menus, dialogs sized to their titles.
-- **0.7.6**: macOS 1.7.6 sync. Movie layers, softer brushes, compact GIF timeline ([details](docs/UPSTREAM_SYNC_1.7.6.md)).
-- **0.7.0–0.7.2**: macOS 1.7.0 sync. Sharpen, Reduce Noise, Rim Light, Volumetric Light, editable shapes, Align and Distribute, PSD export ([details](docs/UPSTREAM_SYNC_1.7.0.md)).
-- **0.5.x**: Lens Effects, GIF layers, PDF import, 16-bit and HDR, CMYK, the Vulkan renderer.
-- **0.4.x and earlier**: themes and Wayland, per-letter text, Camera RAW, layer effects, PSD/SVG import.
-
-All releases: [releases page](https://github.com/ClaudiuJitea/compositorLX/releases).
+Bug reports and pull requests are welcome in [Issues](https://github.com/ClaudiuJitea/compositorLX/issues). For a bug, include your distribution, desktop, graphics card and driver, and the steps that lead to it. Reports from AMD and NVIDIA graphics are especially useful. Run `ctest --test-dir build` before opening a pull request.
 
 ## License
 

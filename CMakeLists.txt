@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.24)
 
-project(CompositorLX VERSION 0.9.3.1 LANGUAGES C CXX)
+project(CompositorLX VERSION 1.2.1 LANGUAGES C CXX)
 
 include(GNUInstallDirs)
 include(FetchContent)
@@ -118,9 +118,12 @@ add_library(compositor_core
     src/io/ChannelPack.cpp
     src/io/GifIO.cpp
     src/io/MovieDecoder.cpp
+    src/io/MovieExporter.cpp
     src/io/MovieDecoder.h
     src/core/EditorSessionMovie.cpp
     src/core/EditorSession.cpp
+    src/core/PerspectiveCrop.cpp
+    src/core/CameraRawPresets.cpp
     src/core/EditorSessionLayers.cpp
     src/core/ShapeEditing.cpp
     src/core/LayerDistances.cpp
@@ -161,6 +164,8 @@ add_library(compositor_core
     src/io/PSDReader.h
     src/io/LensCorrection.cpp
     src/io/LensCorrection.h
+    src/io/RawColor.cpp
+    src/io/RawColor.h
     src/io/RawImporter.cpp
     src/io/RawImporter.h
     src/io/SvgImporter.cpp
@@ -184,6 +189,9 @@ add_library(compositor_core
     src/rendering/ProgressiveBlur.cpp
     src/rendering/DeepImage.cpp
     src/rendering/Scanlines.cpp
+    src/rendering/Pixelate.cpp
+    src/rendering/WarpMesh.cpp
+    src/rendering/RetroPrint.cpp
     src/rendering/Dither.cpp
     src/rendering/Dither.h
     src/rendering/DownsampleCache.cpp
@@ -196,7 +204,8 @@ add_library(compositor_core
     src/rendering/TextFaces.h
     vendor/compositor-rendering/AdjustPixels.c
     vendor/compositor-rendering/BrushPixels.c
-    vendor/compositor-rendering/ContentFill.c
+    vendor/compositor-rendering/EdgeFill.c
+    vendor/compositor-rendering/MeshRaster.c
     vendor/compositor-rendering/DitherPixels.c
     vendor/compositor-rendering/HealPixels.c
     vendor/compositor-rendering/LensPixels.c
@@ -278,6 +287,8 @@ add_library(compositor_ui STATIC
     src/ui/CanvasRulerWidget.cpp
     src/ui/CanvasRulerWidget.h
     src/ui/CanvasWidget.cpp
+    src/ui/CanvasWarp.cpp
+    src/ui/CanvasPerspectiveCrop.cpp
     src/ui/ColorPickerDialog.cpp
     src/ui/ColorPickerDialog.h
     src/ui/CanvasWidget.h
@@ -292,7 +303,10 @@ add_library(compositor_ui STATIC
     src/ui/GifTimeline.cpp
     src/ui/MovieTimeline.cpp
     src/ui/MovieTimeline.h
-    src/ui/MainWindowFilterLayers.cpp
+    src/ui/MainWindowFilters.cpp
+    src/ui/FilterControls.cpp
+    src/ui/FilterMenuSettings.cpp
+    src/ui/CameraRawPresetMenu.cpp
     src/ui/MainWindow.cpp
     src/ui/MainWindowLayerMenu.cpp
     src/ui/MainWindow.h
@@ -344,6 +358,22 @@ target_compile_options(compositor-lx PRIVATE -Wall -Wextra -Wpedantic)
 
 enable_testing()
 add_subdirectory(tests)
+
+# For development: the Qt headers every UI and test file starts with, compiled once. Off by default, so a file missing an
+# include of its own still fails to build.
+option(COMPOSITOR_PCH "Precompile the Qt headers (faster rebuilds)" OFF)
+if(COMPOSITOR_PCH)
+    target_precompile_headers(compositor_ui PRIVATE <QtWidgets/QtWidgets> <QtConcurrent/QtConcurrent> <functional> <memory> <optional>)
+    get_property(compositor_test_targets DIRECTORY tests PROPERTY BUILDSYSTEM_TARGETS)
+    foreach(test_target IN LISTS compositor_test_targets)
+        get_target_property(test_type ${test_target} TYPE)
+        if(NOT test_type STREQUAL "EXECUTABLE" OR test_target STREQUAL "compositor_tests")
+            continue()
+        endif()
+        target_precompile_headers(${test_target} REUSE_FROM compositor_tests)
+    endforeach()
+    target_precompile_headers(compositor_tests PRIVATE <QtWidgets/QtWidgets> <QtTest/QtTest> <functional> <memory> <optional>)
+endif()
 
 install(TARGETS compositor-lx RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 if(ONNXRUNTIME_ROOT)

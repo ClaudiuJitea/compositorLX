@@ -1,5 +1,7 @@
 #include "ui/AsyncImagePreview.h"
 #include "ui/CameraRawDialog.h"
+#include "ui/CameraRawPresetMenu.h"
+#include "ui/PanelUndo.h"
 #include "ui/EditorStyle.h"
 #include "ui/NumericScrub.h"
 #include "rendering/RasterOperations.h"
@@ -184,6 +186,7 @@ CameraRawDialog::CameraRawDialog(QWidget *parent, EditorSession &session, const 
         connect(canvas_, &CanvasWidget::probePressed, this, &CameraRawDialog::probePress);
         connect(canvas_, &CanvasWidget::probeMoved, this, &CameraRawDialog::probeMove);
         connect(canvas_, &CanvasWidget::probeReleased, this, &CameraRawDialog::probeRelease);
+        connect(canvas_, &CanvasWidget::probeLeft, this, [this] { readout_->clear(); });
         canvas_->probeOverlay = [this](QPainter &painter, const QRectF &rect, double zoom) {
             if (originalLayer_.image.isNull()) return;
             const QTransform toDocument = LayerRenderer::pixelToDocument(originalLayer_.transform, originalLayer_.image.size());
@@ -200,7 +203,15 @@ CameraRawDialog::CameraRawDialog(QWidget *parent, EditorSession &session, const 
         };
     }
     loadFromSettings();
+    undo_ = PanelUndo::attach(*this, [this] { return QVariant::fromValue(settings_); }, [this](const QVariant &value) { setSettings(value.value<CameraRawSettings>()); });
     updatePreview();
+}
+
+void CameraRawDialog::applyPreset(CameraRawSettings settings)
+{
+    if (settings.whiteBalance == CameraRawWhiteBalance::Auto)
+        if (const auto solved = CameraRawSettings::autoBalance(originalLayer_.image)) { settings.temperature = solved->first; settings.tint = solved->second; }
+    setSettings(settings);
 }
 
 CameraRawDialog::~CameraRawDialog() { previewJobs_->cancel(); releaseCanvas(); }
@@ -221,6 +232,17 @@ void CameraRawDialog::setupUi()
 {
     auto *mainLayout = new QVBoxLayout(this);
     mainLayout->setSpacing(8);
+
+    auto *topRow = new QHBoxLayout;
+    presets_ = new CameraRawPresetMenu(CameraRawPresetStore::shared(), [this] { return settings_; }, [this](const CameraRawSettings &look) { applyPreset(look); }, this);
+    topRow->addWidget(presets_);
+    topRow->addStretch();
+    // The color under the pointer; blank off the photo.
+    readout_ = new QLabel(this);
+    readout_->setObjectName(QStringLiteral("cameraRawReadout"));
+    readout_->setToolTip(tr("Red, green, and blue of the pixel under the pointer."));
+    topRow->addWidget(readout_);
+    mainLayout->addLayout(topRow);
 
     scopeWidget_ = new ScopeWidget(this);
     connect(scopeWidget_, &ScopeWidget::shadowClippingToggled, this, [this](bool active) {
@@ -292,10 +314,6 @@ void CameraRawDialog::setupUi()
     resetButton_->setToolTip(tr("Puts every Camera Raw control back to its default."));
     connect(resetButton_, &QPushButton::clicked, this, [this] { shows_.fill(true); setSettings(CameraRawSettings()); });
     bottomLayout->addWidget(resetButton_);
-    readout_ = new QLabel(QStringLiteral("R —   G —   B —"), this);
-    readout_->setObjectName(QStringLiteral("cameraRawReadout"));
-    readout_->setToolTip(tr("Color under the pointer, in the adjusted preview."));
-    bottomLayout->addWidget(readout_);
 
     bottomLayout->addStretch();
 
@@ -1264,6 +1282,8 @@ void CameraRawDialog::setSettings(const CameraRawSettings &settings)
 
 void CameraRawDialog::updatePreview()
 {
+    if (undo_) undo_->changed();
+    if (presets_) presets_->refresh();
     if (!previewBox_->isChecked()) {
         previewJobs_->cancel();session_.rollbackLayerImage(layerId_,originalLayer_.image);lastGraded_={};lastGradedSettings_.reset();
         if(onPreview_)onPreview_();
@@ -1497,9 +1517,10 @@ void CameraRawDialog::probeMove(const QPointF &documentPoint, bool dragging)
         if (!readout_) return;
         const auto point = layerPixel(documentPoint);
         const QImage &source = lastGraded_.isNull() ? originalLayer_.image : lastGraded_;
-        if (!point || !QRect(QPoint(), source.size()).contains(*point)) { readout_->setText(QStringLiteral("R —   G —   B —")); return; }
-        const QColor c = source.convertToFormat(QImage::Format_RGBA8888_Premultiplied).pixelColor(*point);
-        readout_->setText(c.alpha() == 0 ? QStringLiteral("R —   G —   B —") : QStringLiteral("R %1   G %2   B %3").arg(c.red()).arg(c.green()).arg(c.blue()));
+        // One pixel converted, not the picture: this runs with every move of the pointer.
+        const QColor c = point && source.rect().contains(*point)
+            ? source.copy(QRect(*point, QSize(1, 1))).convertToFormat(QImage::Format_RGBA8888_Premultiplied).pixelColor(0, 0) : QColor(Qt::transparent);
+        readout_->setText(c.alpha() == 0 ? QString() : QStringLiteral("R %1   G %2   B %3").arg(c.red()).arg(c.green()).arg(c.blue()));
         return;
     }
     if (probe_ == Probe::Guide && guideDraft_) {

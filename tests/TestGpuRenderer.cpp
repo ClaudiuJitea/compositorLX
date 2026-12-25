@@ -178,7 +178,8 @@ class TestGpuRenderer : public QObject {
         QVERIFY2(difference <= tolerance,
                  qPrintable(QString("maximum channel error %1 (limit %2)").arg(difference, 0, 'g', 10).arg(tolerance)));
         if (!(op == 1 && format == QImage::Format_RGBA32FPx4_Premultiplied) &&
-            !((op == 16 || op == 17) && format != QImage::Format_RGBA8888_Premultiplied))
+            // Vignette and Tonal Contrast, and Camera Raw's one pass over a 16-bit layer (mac 3342ccf), stay on the CPU.
+            !((op == 13 || op == 16 || op == 17) && format != QImage::Format_RGBA8888_Premultiplied))
             QVERIFY2(GpuRenderer::lastExecution().accelerated, qPrintable(GpuRenderer::lastExecution().reason));
     }
     void graphResidencyAndCache() {

@@ -1,4 +1,6 @@
 #pragma once
+#include "core/PerspectiveCrop.h"
+#include "rendering/WarpMesh.h"
 #include "core/LayerDistances.h"
 #include "io/CMYK.h"
 #include <functional>
@@ -54,6 +56,7 @@ public:
     void setDocument(std::shared_ptr<Document> document, bool invalidate = true);
     void fitCanvas();
     void setGamutWarning(bool enabled,bool proof) { gamutWarning_=enabled; proofEnabled_=proof; proofCache_={}; update(); }
+    [[nodiscard]] const std::optional<CMYKProfile> &proofProfile() const { return proofProfile_; }
     void setProofProfile(const std::optional<CMYKProfile> &profile) { proofProfile_=profile; proofCache_={}; update(); }
     void setNavigatorVisible(bool value) { navigatorVisible_=value; update(); }
     // Toggle Fullscreen (F): the canvas alone on black, without the navigator (mac canvasOnly).
@@ -187,10 +190,22 @@ public:
     void refreshPendingGradient();
     void resolvePendingGradient(bool commit = true);
     [[nodiscard]] bool hasPendingGradient() const { return pendingGradient_.has_value(); }
+    // Applies or drops a distortion or a warp being shaped.
     void resolvePendingDistortion(bool apply = true);
+    // The Move bar's Warp: bends the active picture layer over a mesh, until it's applied or cancelled.
+    [[nodiscard]] bool canBeginWarp() const;
+    void beginWarp();
+    void resetWarp();
+    [[nodiscard]] const std::optional<WarpMesh> &warp() const { return warp_; }
+    void setWarp(const WarpMesh &mesh);
     void resolvePendingCrop(bool apply = true);
     [[nodiscard]] std::optional<QRectF> cropRect() const { return cropRect_; }
     [[nodiscard]] double cropRatio() const { return cropRatio_; }
+    // Crop's Perspective: the four corners on show, the frame's own until one is dragged.
+    void setCropPerspective(bool on);
+    [[nodiscard]] std::optional<PerspectiveCrop::Corners> visibleCropCorners() const;
+    [[nodiscard]] const std::optional<PerspectiveCrop::Corners> &cropCorners() const { return cropCorners_; }
+    void setCropCorners(const PerspectiveCrop::Corners &corners);
     void invalidateDocument();
     // The composite on show (for tests and sampling).
     [[nodiscard]] const QImage &renderedImage() const { return renderedDocument_; }
@@ -225,6 +240,8 @@ signals:
     void transformCancelRequested();
     void layerDistortionRequested(const QPolygonF &corners, bool maskOnly);
     void pendingDistortionChanged(bool pending);
+    void layerWarpRequested(const WarpMesh &mesh);
+    void warpChanged(bool warping);
     void pendingCropChanged(bool pending);
     void duplicateLayerForTransformRequested();
     void rectangularSelectionRequested(const QRect &rect, int mode);
@@ -234,6 +251,7 @@ signals:
     void selectedPixelsNudgeRequested(const QPoint &offset);
     void selectedPixelsDragStarted(bool duplicate);
     void cropRequested(const QRect &rect);
+    void perspectiveCropRequested(const PerspectiveCrop::Corners &corners);
     void wandModeChanged(WandMode mode);
     void magicWandRequested(const QPoint &point, int mode);
     void objectSelectionRequested(const QPoint &point, int mode);
@@ -259,6 +277,7 @@ signals:
     void probePressed(const QPointF &documentPoint);
     void probeMoved(const QPointF &documentPoint, bool dragging);
     void probeReleased(const QPointF &documentPoint);
+    void probeLeft();   // the pointer left the canvas
     void hueTargetStarted(const QPoint &point);
     void hueTargetDragged(double viewDelta, bool adjustsHue);
     void hueTargetFinished();
@@ -366,7 +385,8 @@ private:
     std::optional<QPair<QUuid, QImage>> moviePreview_;
     std::optional<QUuid> textEditingLayer_;
     double zoom_ = 1.0;
-    bool fitPending_ = true;
+    void fitOpened();
+    bool fitPending_ = true;   // the opened document's fit waits for the canvas to be on screen
     QPointF panOffset_;
     QPoint lastMousePosition_;
     bool panning_ = false;
@@ -423,11 +443,46 @@ private:
     std::array<QPointF, 4> distortionOriginal_{};
     std::array<QPointF, 4> distortionCorners_{};
     bool pendingDistortion_ = false;
+    void endWarp(bool apply);
+    [[nodiscard]] const Layer *warpedLayer() const;
+    [[nodiscard]] std::optional<WarpMesh::Target> warpTargetAt(const QPointF &documentPoint) const;
+    [[nodiscard]] QCursor warpCursor(const QPointF &documentPoint, Qt::KeyboardModifiers modifiers) const;
+    void pressWarp(QMouseEvent *event);
+    void dragWarp(QMouseEvent *event);
+    void previewWarp(Document &snapshot) const;
+    void paintWarp(QPainter &painter, const QRectF &canvas) const;
+    std::optional<WarpMesh> warp_;
+    struct WarpDrag { WarpMesh mesh; WarpMesh::Target target; QPointF start; };
+    std::optional<WarpDrag> warpDrag_;
+    // The layer as last warped for the canvas, and what it was made from.
+    struct WarpPreview {
+        WarpMesh mesh;
+        LayerTransform transform;
+        qint64 image = 0, mask = 0;
+        std::optional<LayerTransform> maskPlacement;
+        bool maskLinked = true;
+        std::optional<LayerEffects> effects;
+        std::optional<Layer> result;
+        [[nodiscard]] bool sameSource(const WarpPreview &other) const {
+            return mesh == other.mesh && transform == other.transform && image == other.image && mask == other.mask
+                && maskPlacement == other.maskPlacement && maskLinked == other.maskLinked && effects == other.effects;
+        }
+    };
+    mutable std::optional<WarpPreview> warpPreview_;
     bool distortMoveAll_ = false;
     Tool tool_ = Tool::Move;
     bool selectionDragging_ = false;
     bool movingSelection_ = false;
-    enum class CropDrag { None, Create, Move, Resize };
+    enum class CropDrag { None, Create, Move, Resize, Corners };
+    [[nodiscard]] int cropCornerAt(const QPointF &documentPoint) const;
+    bool pressCropCorners(const QPointF &point);
+    void dragCropCorners(const QPointF &point);
+    [[nodiscard]] QCursor cropCornersCursor(const QPointF &documentPoint) const;
+    void paintCropCorners(QPainter &painter, const QRectF &canvas) const;
+    bool cropPerspective_ = false;
+    std::optional<PerspectiveCrop::Corners> cropCorners_;
+    PerspectiveCrop::Corners cropCornersStart_{};
+    int cropCornerDragged_ = -1;
     CropDrag cropDrag_ = CropDrag::None;
     std::optional<QRectF> cropRect_;
     QRectF cropOriginal_;

@@ -104,13 +104,14 @@ inline constexpr int Luminosity = 23;
 
 // Named parameter slots per operation.
 namespace GpuParam {
+struct Copy { enum : int { dx = 0, dy = 1, sourceWidth = 2, sourceHeight = 3, }; };
 struct Exposure { enum : int { multiplier = 0, offset = 1, inverseGamma = 2, linear = 3, }; };
 struct Cube { enum : int { grid = 0, clipping = 1, }; };
 struct BoxBlur { enum : int { radius = 0, axis = 1, span = 2, }; };
 struct Gaussian { enum : int { reach = 0, axis = 1, clear = 2, }; };
 struct Mask { enum : int { useAlpha = 0, factor = 1, }; };
-struct Bloom { enum : int { amount = 0, deep = 1, }; };
-struct MotionBlur { enum : int { horizontal = 0, slope = 1, reach = 2, origin = 3, }; };
+struct Bloom { enum : int { amount = 0, deep = 1, stage = 2, cutoff = 3, gain = 4, }; };
+struct MotionBlur { enum : int { horizontal = 0, slope = 1, reach = 2, origin = 3, carry = 4, }; };
 struct ProgressiveMix { enum : int { startX = 0, startY = 1, deltaX = 2, deltaY = 3, radial = 4, low = 5, high = 6, strongest = 7, level = 8, }; };
 struct Composite { enum : int { mode = 0, opacity = 1, }; };
 struct Transform { enum : int { m11 = 0, m21 = 1, dx = 2, m12 = 3, m22 = 4, dy = 5, sourceWidth = 6, sourceHeight = 7, smooth = 8, opacity = 9, }; };

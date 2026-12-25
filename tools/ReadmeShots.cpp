@@ -1,6 +1,8 @@
 // Developer tool: renders the README's screenshots from the real editor, offscreen.
 //   readme_shots <output-dir> <forest-photo> <leaf-photo> [movie]
 //   readme_shots <output-dir> --0.9.3 <aurora-photo>
+//   readme_shots <output-dir> --1.2.1 <leaf-photo>
+// 1.2.1's: warp.jpg (the leaf bent with the Move tool's Warp) and retro-print.jpg (the editor with the Retro Print panel).
 // 0.9.3's: fill-effect.jpg (outlined, glowing text made with Fill at 0% over mizuno-as's "Big Dipper", an Ubuntu
 // wallpaper, CC BY-SA 4.0, with the Effects panel on Fill) and mcp-settings.jpg (a pen and pencil sketch drawn through
 // MCP's brush_stroke, with Settings › General showing MCP control).
@@ -163,6 +165,60 @@ int main(int argc, char **argv)
             window.showSettings(0);
             window.session().markSaved();
             QSettings().remove(QStringLiteral("mcp/access"));
+        }
+        return 0;
+    }
+    if (argc == 4 && QString::fromLocal8Bit(argv[2]) == QLatin1String("--1.2.1")) {
+        const QString out = QString::fromLocal8Bit(argv[1]);
+        const QString leafPath = QString::fromLocal8Bit(argv[3]);
+        QDir().mkpath(out);
+        const auto open = [&](MainWindow &window) {
+            window.resize(1866, 1000);
+            window.show();
+            if (!window.importImageFiles({leafPath})) { std::fprintf(stderr, "could not read the photo\n"); return false; }
+            window.syncDocumentViews();
+            QTest::qWait(800);
+            return true;
+        };
+        // 6. Warp: a corner curled in and the middle pushed aside.
+        {
+            MainWindow window;
+            if (!open(window)) return 1;
+            auto *canvas = window.findChild<CanvasWidget *>();
+            canvas->beginWarp();
+            QApplication::processEvents();
+            const QRectF box = canvas->canvasRect();
+            const auto drag = [&](QPointF from, QPointF by) {
+                const QPoint start = (box.topLeft() + QPointF(from.x() * box.width(), from.y() * box.height())).toPoint();
+                const QPoint end = start + QPointF(by.x() * box.width(), by.y() * box.height()).toPoint();
+                QTest::mousePress(canvas, Qt::LeftButton, {}, start);
+                QTest::mouseMove(canvas, (start + end) / 2);
+                QTest::mouseMove(canvas, end);
+                QTest::mouseRelease(canvas, Qt::LeftButton, {}, end);
+            };
+            drag({0, 0}, {.10, .16});
+            drag({1, 1}, {-.09, -.14});
+            drag({1. / 3, 1. / 3}, {.06, -.05});
+            QTest::qWait(1200);
+            composite(window).save(QDir(out).filePath(QStringLiteral("warp.jpg")), "JPG", 90);
+            canvas->resetWarp();
+            QTest::keyClick(canvas, Qt::Key_Escape);
+            window.session().markSaved();
+        }
+        // 7. Retro Print, its dots large enough to see with the whole photo in view.
+        {
+            MainWindow window;
+            if (!open(window)) return 1;
+            QTimer::singleShot(500, &window, [&] {
+                if (QDialog *d = visibleDialog(QStringLiteral("Retro Print"))) {
+                    if (auto *slider = d->findChild<QSlider *>()) slider->setValue(slider->maximum());
+                    for (int i = 0; i < 24; ++i) QTest::qWait(250);
+                    composite(window).save(QDir(out).filePath(QStringLiteral("retro-print.jpg")), "JPG", 90);
+                    d->reject();
+                } else std::fprintf(stderr, "no Retro Print panel\n");
+            });
+            if (QAction *a = action(window, QStringLiteral("Retro Print"))) a->trigger();
+            window.session().markSaved();
         }
         return 0;
     }

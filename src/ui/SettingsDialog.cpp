@@ -1,16 +1,20 @@
 // Settings (mac 1.9.3 CompositorSettingsView): General (Appearance, Allow MCP control and the AI apps to add Compositor
-// to), Shortcuts and Updates, in one window opened from Edit › Settings… (Ctrl+,).
+// to), Shortcuts, Filters and Updates, in one window opened from Edit › Settings… (Ctrl+,).
 
 #include "ui/MainWindow.h"
 #include "core/UpdateCheck.h"
 
 #include "ui/CanvasWidget.h"
+#include "ui/EditorIcons.h"
 #include "ui/EditorStyle.h"
+#include "ui/FilterMenuSettings.h"
 #include "ui/KeyboardShortcutsDialog.h"
 #include "ui/McpCompanion.h"
 #include "ui/McpConnect.h"
 #include "ui/SegmentedControl.h"
+#include "ui/ShortcutManager.h"
 
+#include <QAbstractButton>
 #include <QAction>
 #include <QApplication>
 #include <QButtonGroup>
@@ -23,6 +27,7 @@
 #include <QLabel>
 #include <QLocale>
 #include <QSettings>
+#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QStackedWidget>
@@ -72,6 +77,38 @@ QWidget *scrolled(QWidget *page)
     return scroll;
 }
 
+// A filter's row in Settings › Filters: an eye, its name, dimmed while it's hidden (mac FilterVisibilityRow).
+class FilterRow final : public QAbstractButton {
+public:
+    FilterRow(const QString &name, QWidget *parent) : QAbstractButton(parent)
+    {
+        setText(name);
+        setObjectName(QStringLiteral("settingsFilter ") + name);
+        setAccessibleName(tr("Show %1 in menus").arg(name));
+        setCheckable(true);
+        setMinimumHeight(30);
+        setAttribute(Qt::WA_Hover);
+    }
+    QSize sizeHint() const override { return {fontMetrics().horizontalAdvance(text()) + 42, 30}; }
+
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        QColor ink = palette().color(QPalette::WindowText);
+        if (underMouse() || hasFocus()) {
+            QColor under = ink; under.setAlphaF(.07f);
+            painter.setPen(Qt::NoPen); painter.setBrush(under);
+            painter.drawRoundedRect(rect(), 6, 6);
+        }
+        painter.setOpacity(isChecked() ? 1 : .35);
+        editorIcon(isChecked() ? 54 : 55).paint(&painter, QRect(7, (height() - 18) / 2, 18, 18));
+        painter.setPen(ink);
+        painter.drawText(rect().adjusted(34, 0, -7, 0), Qt::AlignVCenter | Qt::AlignLeft, text());
+    }
+};
+
 // One AI app's row: its name (a green dot when connected), what Connect does or did, and its button.
 struct ClientRow {
     QLabel *name = nullptr, *dot = nullptr, *note = nullptr;
@@ -92,7 +129,7 @@ void MainWindow::showSettings(int initialPage)
 
     // The pages, as one segmented control.
     auto *tabsRow = new QHBoxLayout; tabsRow->addStretch();
-    auto *group = new SegmentedControl({tr("General"), tr("Shortcuts"), tr("Updates")}, &dialog);
+    auto *group = new SegmentedControl({tr("General"), tr("Shortcuts"), tr("Filters"), tr("Updates")}, &dialog);
     group->setObjectName(QStringLiteral("settingsPages"));
     tabsRow->addWidget(group);
     tabsRow->addStretch();
@@ -232,7 +269,71 @@ void MainWindow::showSettings(int initialPage)
     shortcuts->setWindowFlags(Qt::Widget);
     // Its Save and Cancel finish with Settings, as they finished the Keyboard Shortcuts window.
     connect(shortcuts, &QDialog::finished, &dialog, &QDialog::accept);
-    pages->addWidget(shortcuts);
+    auto *shortcutsPage = new QWidget;
+    auto *shortcutsLayout = new QVBoxLayout(shortcutsPage);
+    shortcutsLayout->setContentsMargins(0, 0, 0, 0);
+    shortcutsLayout->setSpacing(0);
+    auto *shortcutsTitle = heading(tr("Shortcuts"), shortcutsPage, 1.4);
+    shortcutsTitle->setContentsMargins(24, 24, 24, 0);
+    shortcutsLayout->addWidget(shortcutsTitle);
+    shortcutsLayout->addWidget(shortcuts, 1);
+    pages->addWidget(shortcutsPage);
+
+    // Filters: which of them the menus list (mac FilterSettingsPage).
+    auto *filters = new QWidget;
+    auto *filtersLayout = new QVBoxLayout(filters);
+    filtersLayout->setContentsMargins(24, 24, 24, 24);
+    filtersLayout->setSpacing(11);
+    auto *filtersTitle = new QHBoxLayout;
+    filtersTitle->addWidget(heading(tr("Filters"), filters, 1.4));
+    filtersTitle->addStretch();
+    auto *showAll = new QPushButton(tr("Show All"), filters);
+    showAll->setObjectName(QStringLiteral("settingsShowAllFilters"));
+    filtersTitle->addWidget(showAll);
+    filtersLayout->addLayout(filtersTitle);
+    const QKeySequence find = ShortcutManager::instance().shortcut(QStringLiteral("Search Commands"));
+    filtersLayout->addWidget(note(find.isEmpty() ? tr("Hidden filters are still available in Search Commands.")
+                                                 : tr("Hidden filters are still available in Search Commands (%1).").arg(find.toString(QKeySequence::NativeText)), filters));
+    auto *columns = new QHBoxLayout;
+    columns->setSpacing(14);
+    QVector<QPair<QString, FilterRow *>> filterRows;
+    const auto column = [&](const QString &title, const QStringList &names) {
+        auto *box = card(filters);
+        auto *list = static_cast<QVBoxLayout *>(box->layout());
+        list->setContentsMargins(8, 15, 8, 10);
+        list->setSpacing(0);
+        auto *head = heading(title, box);
+        head->setContentsMargins(7, 0, 7, 0);
+        list->addWidget(head);
+        auto *under = new QFrame(box); under->setFrameShape(QFrame::HLine); under->setFrameShadow(QFrame::Plain);
+        list->addSpacing(11); list->addWidget(under); list->addSpacing(6);
+        for (const QString &name : names) {
+            auto *row = new FilterRow(name, box);
+            list->addWidget(row);
+            filterRows.append({name, row});
+        }
+        list->addStretch();
+        columns->addWidget(box, 1);
+    };
+    column(tr("Filter & Adjustment Layer"), FilterMenuSettings::layerFilters());
+    column(tr("Filter Only"), FilterMenuSettings::otherFilters());
+    filtersLayout->addSpacing(6);
+    filtersLayout->addLayout(columns);
+    filtersLayout->addStretch();
+    const auto showHidden = [filterRows, showAll] {
+        const QSet<QString> hidden = FilterMenuSettings::hidden();
+        for (const auto &[name, row] : filterRows) row->setChecked(!hidden.contains(name));
+        showAll->setEnabled(!hidden.isEmpty());
+    };
+    showHidden();
+    const auto changeFilters = [this, showHidden] {
+        showHidden();
+        for (QWidget *top : QApplication::topLevelWidgets()) if (auto *window = dynamic_cast<MainWindow *>(top)) window->applyFilterMenus();
+    };
+    for (const auto &[name, row] : filterRows)
+        connect(row, &QAbstractButton::clicked, &dialog, [name, changeFilters](bool on) { FilterMenuSettings::setVisible(on, name); changeFilters(); });
+    connect(showAll, &QPushButton::clicked, &dialog, [changeFilters] { FilterMenuSettings::showAll(); changeFilters(); });
+    pages->addWidget(scrolled(filters));
 
     // Updates.
     auto *updates = new QWidget;
@@ -279,7 +380,7 @@ void MainWindow::showSettings(int initialPage)
     pages->addWidget(scrolled(updates));
 
     connect(group, &SegmentedControl::currentIndexChanged, pages, &QStackedWidget::setCurrentIndex);
-    const int start = std::clamp(initialPage, 0, 2);
+    const int start = std::clamp(initialPage, 0, 3);
     group->setCurrentIndex(start);
     pages->setCurrentIndex(start);
     dialog.exec();

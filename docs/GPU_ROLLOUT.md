@@ -1,16 +1,18 @@
-# GPU rendering in CompositorLX 0.5.5
+# The GPU and multithreading in CompositorLX
 
-The 0.5.5 release and its assets were refreshed (again) with the follow-up to the GPU audit: exact CPU-matching exports, compact GPU storage, tiled large documents, an incremental canvas, asynchronous filter previews and a reworked Rendering panel. The application version stays **0.5.5**. CompositorLX is a mixed CPU/GPU editor: the CPU renderer is the reference and the fallback for everything, and the GPU is used where it measurably helps.
+CompositorLX is a mixed CPU/GPU editor. The CPU renderer is the reference and the fallback for everything, and the GPU (Vulkan compute) is used where it measurably helps. Work that stays on the CPU runs on every core where its rows are independent.
+
+This describes the app as of 1.2.1. The measurements are from the releases named beside them.
 
 ## What runs where
 
 | Area | GPU (Vulkan compute) | CPU |
 | --- | --- | --- |
-| Canvas display | The whole document as one GPU graph (or overlapping tiles of one) in Automatic and GPU modes: all 24 blend modes, layer and folder masks, opacity, aligned and transformed layers, layer effects, and the filter layers Invert, Exposure, Levels, Curves, Hue/Saturation, Black & White, Color Balance, Gradient Map, Gaussian Blur, Motion Blur, Bloom / Glow, Progressive Blur, RGB Split, Add Noise and Grain (the last two from 0.5.8, ported from macOS GPUNoise). Re-renders after an edit reuse the composite of the unchanged layers below it. | Clipping stacks, adjustment layers on 16-bit/HDR documents, and effects rasterization. |
+| Canvas display | The whole document as one GPU graph (or overlapping tiles of one) in Automatic and GPU modes: all 24 blend modes, layer and folder masks, opacity, aligned and transformed layers, layer effects, and the filter layers Invert, Exposure, Levels, Curves, Hue/Saturation, Black & White, Color Balance, Gradient Map, Gaussian Blur, Motion Blur, Bloom / Glow (with its Threshold), Progressive Blur, Vignette, Tonal Contrast, Sharpen, RGB Split, Add Noise and Grain. Re-renders after an edit reuse the composite of the unchanged layers below it. | Clipping stacks, adjustment layers on 16-bit/HDR documents, and effects rasterization. |
 | Exports and committed results | Only when **GPU** is chosen explicitly. | **Automatic and CPU modes**: export, GIF frames, project previews, Copy Merged, Merge/Flatten, channel packing and sampling always use the CPU reference, so a file renders byte-identically on every machine. |
-| Filters and adjustments | Exposure, Hue/Saturation, Levels, Curves, Gradient Map, Black & White, Color Balance, Gaussian/Motion/Progressive Blur, Bloom, RGB Split, Lens Effects (all five, from 0.5.8, see [LENS_EFFECTS_GPU.md](LENS_EFFECTS_GPU.md)), mask feathering, layer-effect blur, small-radius morphology. | Invert (memory-bound; CPU is faster), large-radius stroke morphology (the CPU deque is faster on the tested GPU), destructive noise, grain, dither, scanlines, lens correction, tonal contrast and vignette (the shared macOS kernels, on all cores), healing, cloning, warping, selections, codecs. |
+| Filters and adjustments | Exposure, Hue/Saturation, Levels, Curves, Gradient Map, Black & White, Color Balance, Gaussian/Motion/Progressive Blur, Bloom, RGB Split, Lens Effects (all five, [below](#lens-effects)), Sharpen, Reduce Noise's smoothing, Rim Light, Volumetric Light's beams, mask feathering, layer-effect blur, small-radius morphology. | Invert (memory-bound; CPU is faster), large-radius stroke morphology (the CPU deque is faster on the tested GPU), destructive noise, grain, dither, scanlines, lens correction, tonal contrast and vignette (the shared macOS kernels, on all cores), Pixelate, Retro Print (except its glow), Warp, Perspective Crop, Content-Aware Fill, healing, cloning, selections, codecs. |
 | Filter dialogs | Previews of layers of 512 × 512 pixels and larger render on a worker thread from a snapshot of the document; only the newest result reaches the layer, the dialog never waits, and OK reuses the finished preview. | Smaller layers preview synchronously (no visible latency). |
-| Camera RAW | The composed color table (from 0.5.8, as macOS MetalCameraRawLookup: byte for byte the CPU's). Previews, the histogram/scope and the clipping overlay are computed on a worker; OK reuses the shown full-resolution preview or renders on a worker. | The rest of the develop pipeline (the shared macOS kernels, on all cores). |
+| Camera RAW | The composed color table (as macOS MetalCameraRawLookup: byte for byte the CPU's). Previews, the histogram/scope and the clipping overlay are computed on a worker; OK reuses the shown full-resolution preview or renders on a worker. | The rest of the develop pipeline (the shared macOS kernels, on all cores). 16-bit layers go through once, at 16 bits. |
 | Canvas presentation | Qt OpenGL presentation of the rendered image (Automatic on Mesa and Intel drivers; OpenGL can be chosen on others). | Raster presentation in CPU mode, on untested drivers in Automatic, offscreen, or with software GL. |
 | Remove Background | — | **Released packages run the model on the CPU.** The optional OpenVINO/CUDA provider code is dormant unless the app is built against a provider-enabled ONNX Runtime; it is not tested or shipped. |
 
@@ -56,16 +58,23 @@ Testing aids: `COMPOSITOR_GPU_ALLOW_SOFTWARE=1` (lavapipe), `COMPOSITOR_GPU_FORC
 
 The CPU renderer is the reference. Fixture tolerances (all exercised by the tests): 8-bit filters within 1 level, documents within 2 levels (a 20-layer stack of mixed modes: 3 levels), 16-bit and float filters and blends within 0.00015, Progressive Blur's half-float output within 0.001, HDR component blends within 0.0005. The 8-bit Gaussian, the morphology and the Normal/QPainter-mode composites match exactly.
 
-Fixed CPU-side issues found by the audit:
+RGB Split computes in 32-bit floats where the CPU accumulates in doubles, with the jitter worked out on the CPU so that both sample alike: at most 1 level apart. Lens Effects: 1 level at 8 bits, 2·10⁻³ at 16 bits, 4·10⁻³ relative for HDR.
 
-- HDR documents using Hue, Saturation, Color or Luminosity layers produced NaN pixels (gray colors made the W3C clip divide 0 by 0). The degenerate clip is now skipped on both backends, which keeps the result continuous.
-- Hard Mix decided exact ties (e.g. 168/174 + 4/116 = 1) by floating-point accident; it now compares exact integers.
-- Blend-mode layers that are scaled or rotated now composite as a placed plane, like the custom modes already did; QPainter's scaled Nearest drawing sampled differently under non-SourceOver modes.
-- 8-bit exposure uses an exact lookup table of every (value, alpha) pair, and Hue/Saturation and the custom blend modes run on all cores, with results proven identical to the per-pixel code.
+## Lens Effects
+
+Each effect runs one color channel at a time, on single-channel float planes, as one graph per channel. That keeps a 24-megapixel photo within the default 512 MiB. If anything fails, the whole effect falls back to the CPU. Only the brightness masks (luma and a tone curve) are made on the CPU.
+
+- **In-place region passes** (`GpuGraph::update`): a pass can write into its input over a rectangle, so sums accumulate in place and each Starburst band touches only its own rows. An update whose input is read again later is refused, and the CPU draws instead.
+- **Transient sources** (`GpuGraph::transient`) give their memory to later passes once read.
+- **Wide blurs on a smaller copy**: a Gaussian wider than σ 16 averages blocks of `ceil(σ / 7)` pixels, blurs the copy by the rest of σ and scales it back, so its cost stays the same however wide it is. The CPU and the GPU do the same arithmetic.
+
+## The CPU, on all cores
+
+The Mac runs some of its shared C kernels on one thread. `scripts/port-kernel.py` runs their outer row loop on every core when the kernels are synced (`ROW_PARALLEL`), with identical results. Within one brush dab every pixel is independent, so dabs, the stroke's composite and the blend at its end are split over the cores too. The Mac moves Liquify and Smudge dabs to Metal; here a GPU round trip per pointer move would cost about what the dabs cost on the CPU, so they stay.
 
 ## Measurements
 
-Measured 2026-10-23 with `gpu_benchmark` on an Intel Core i7-1265U (12 threads) with Iris Xe (ADL GT2), Mesa 26.0.8, Ubuntu 26.04, Qt 6.10.2, Release build, default 512 MiB budget; medians of 3–5 runs. Results vary with content, settings, clocks and thermal state, and say nothing about other GPUs. Peak resident memory of the whole benchmark: 1867 MiB.
+The first tables were measured for 0.5.5 on 2026-10-23 with `gpu_benchmark` on an Intel Core i7-1265U (12 threads) with Iris Xe (ADL GT2), Mesa 26.0.8, Ubuntu 26.04, Qt 6.10.2, Release build, default 512 MiB budget; medians of 3–5 runs. Results vary with content, settings, clocks and thermal state, and say nothing about other GPUs. Peak resident memory of the whole benchmark: 1867 MiB.
 
 #### First GPU use in a fresh process
 
@@ -120,12 +129,56 @@ Notes: Exposure is only ~1.1× faster on the GPU cold because its CPU path becam
 
 Reproduce with `./build/tests/gpu_benchmark` (or `--quick`). "Cold" gives every run a new image, so uploads are included; "warm" repeats the same image, as slider previews do.
 
+#### 6000 × 4000, measured for 0.5.8 (same computer, `feature_benchmark` and `lens_benchmark`)
+
+| Lens Effect | CPU | Vulkan |
+| --- | ---: | ---: |
+| Anamorphic Flare | 4225 ms | 1594 ms |
+| Starburst | 4012 ms | 1630 ms |
+| Mist | 2343 ms | 1109 ms |
+| Prism | 2362 ms | 922 ms |
+| Bokeh | 2994 ms | 1206 ms |
+
+| Canvas with two layers and… | GPU mode | CPU |
+| --- | ---: | ---: |
+| a live Add Noise layer | 187 ms | 402 ms |
+| a live Hue/Saturation layer | 160 ms | 1004 ms |
+| a live Levels layer | 165 ms | 852 ms |
+
+| CPU filter | One thread per kernel | All cores |
+| --- | ---: | ---: |
+| Add Noise | 1551 ms | 383 ms |
+| Grain | 1048 ms | 285 ms |
+| Lens Correction | 473 ms | 153 ms |
+| Vignette | 736 ms | 250 ms |
+| Tonal Contrast | 2845 ms | 1027 ms |
+| Layer effects (stroke, shadows, glows, overlay) | 2558 ms | 965 ms |
+
+| One pointer move | 400 px brush | 1000 px brush |
+| --- | ---: | ---: |
+| Liquify | 4.2 ms | 29.5 ms |
+| Smudge | 3.4 ms | 22.7 ms |
+| Soft brush | 1.0 ms | 8.0 ms |
+| Hard brush | 0.8 ms | 6.4 ms |
+
+Remove Background's model takes about 0.3 s for a 24-megapixel photo on the CPU. A GPU provider would save about 0.2 s of that and add very roughly 150–250 MB to each package. Its preview refines the mask on a copy at most 1400 pixels long (182 ms for each slider move instead of 1725 ms).
+
 ## Validation
 
-- **CTest:** 26 suites, including `gpu_renderer_tests` (120), `gpu_document_tests` (40: placement × sampling × blend-mode matrix, HDR, audit probes, Automatic decisions, determinism of exports, tiling, prefix cache, scheduling, memory lifecycle, exact paths) and `gpu_ui_tests` (11: asynchronous previews, Rendering panel overrides, canvas presentation).
+- **CTest:** the renderer has suites of its own: `gpu_renderer_tests`, `gpu_document_tests` (placement × sampling × blend-mode matrix, HDR, Automatic decisions, determinism of exports, tiling, prefix cache, scheduling, memory lifecycle), `gpu_ui_tests`, `rgb_split_gpu_tests`, `lens_effects_gpu_tests`, `feature_gpu_tests` and `filter_layers_gpu_tests`. The `…_no_driver_tests` suites check for the exact CPU result without a Vulkan driver.
 - **Iris Xe (Mesa 26.0.8):** all GPU suites with `COMPOSITOR_REQUIRE_VULKAN_TESTS=1`; under the Khronos validation layer with synchronization checks, normally and with forced staging: 0 validation errors; at 64 and 128 MiB budgets; OpenGL canvas on X11 (XWayland) and native Wayland.
 - **lavapipe (software Vulkan, a second, independent implementation):** all GPU suites pass, also with forced staging and under validation. `scripts/ci-gpu-tests.sh` runs these passes on machines without a GPU; `.github/workflows/ci.yml` runs the build, the suite and that script (manually triggered).
 - **Not tested on hardware:** AMD (RADV), NVIDIA, Optimus laptops, ReBAR, and GPU execution providers for Remove Background. The discrete-GPU memory path is exercised only through forced staging.
+
+## Not done yet
+
+- **Smaller previews.** The Mac previews most filters on a copy at most 2048 pixels long. LX previews them at full size, which on a 24-megapixel layer is the main cost of dragging a slider.
+- **Redrawing only what changed.** After an edit the canvas reuses the composite of the layers below it, but draws the rest whole. A brush stroke already redraws only its own area.
+- **Double-buffered staging.** It would halve the memory each graph may use.
+- **Large-radius morphology** with shared-memory kernels. The CPU is faster past a radius of 6.
+- **A test on AMD and NVIDIA hardware.**
+
+What else could move to the GPU is listed in [UPSTREAM_SYNC_2.2.1.md](UPSTREAM_SYNC_2.2.1.md#gpu-candidates-still-on-the-cpu).
 
 ## Building
 

@@ -12,8 +12,7 @@ src = path.read_text()
 # pixel exactly as the single-threaded loop makes it.
 ROW_PARALLEL = {
     'NoisePixels.c': ['noise_add_at'],
-    'LensPixels.c': ['lens_distort'],
-    'AdjustPixels.c': ['adjust_gradient_map', 'adjust_grain', 'adjust_black_white', 'adjust_color_balance',
+    'AdjustPixels.c': ['adjust_gradient_map', 'adjust_black_white', 'adjust_color_balance',
                        'adjust_colored_vignette', 'adjust_tonal_contrast'],
 }
 ROW_PRAGMA = '    _Pragma("omp parallel for schedule(static)")\n'
@@ -27,7 +26,16 @@ for function in ROW_PARALLEL.get(path.name, []):
     if not src[:loop.start()].endswith(ROW_PRAGMA):
         src = src[:loop.start()] + ROW_PRAGMA + src[loop.start():]
 
-if '#include <dispatch/dispatch.h>' not in src:
+# Mesh warp's vertices are a clang vector on the Mac; a plain struct does the same work with GCC.
+if path.name == 'MeshRaster.c':
+    for name in 'bc':
+        line = f'    {name} -= a;\n'
+        if line not in src:
+            raise ValueError(f'MeshRaster.c: no "{line.strip()}"')
+        src = src.replace(line, f'    {name} = (MeshVertex){{{name}.x - a.x, {name}.y - a.y, {name}.z - a.z, {name}.w - a.w}};\n')
+
+# CameraRawKernels.h is included by AdjustPixels.c, once a pixel depth, and uses its libdispatch include.
+if '#include <dispatch/dispatch.h>' not in src and path.name != 'CameraRawKernels.h':
     path.write_text(src)
     sys.exit(0)
 src = src.replace('#include <dispatch/dispatch.h>\n', '')
@@ -71,7 +79,7 @@ while (m := pattern.search(src)):
         small, bands = (32, 16) if name == 'in_row_bands' else (64, 32)
         kind = 'int' if name == 'in_row_bands' else 'size_t'
         first, last = names[-2:]
-        prefix = f'{{\n    const {kind} band_rows_ = ({count}), band_count_ = band_rows_ < {small} ? 1 : {bands}, band_size_ = (band_rows_ + band_count_ - 1) / band_count_;\n    _Pragma("omp parallel for schedule(static)")\n    for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {{\n        {kind} {first} = ({kind})band_index_ * band_size_, {last} = {first} + band_size_ < band_rows_ ? {first} + band_size_ : band_rows_;\n        if ({first} >= {last}) continue;'
+        prefix = f'{{\n    const {kind} band_rows_ = ({count}), band_count_ = band_rows_ < {small} ? 1 : {bands}, band_size_ = (band_rows_ + band_count_ - 1) / band_count_;\n    _Pragma("omp parallel for schedule(static)")\n    for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {{\n        {kind} {first} = ({kind})band_index_ * band_size_, {last} = {first} + band_size_ < band_rows_ ? {first} + band_size_ : band_rows_;\n        if ({first} >= {last}) continue;\n       '
         if len(names) == 3: prefix += f'\n        int {names[0]} = (int)band_index_; (void){names[0]};'
     suffix = f'\n{label}: ;\n    }}\n}}' if f'goto {label}' in body else '\n    }\n}'
     src = src[:m.start()] + prefix + body + suffix + src[end + 3:]

@@ -29,7 +29,7 @@ struct RgbSplitSettings {
 };
 // Filter-layer settings (filterLayerSettings) in the pixel grid of an image of `size` placed at `origin` with
 // `unitsPerPixel` document units per pixel; shared by the CPU renderer and the GPU document graph.
-struct BloomFilterSettings { double amount = 40, radius = 24; };
+struct BloomFilterSettings { double amount = 40, radius = 24, threshold = 0; };
 ProgressiveBlurSettings progressiveFromJson(const QJsonObject &adjustment, QSize size, const QPointF &origin = {},
                                             double unitsPerPixel = 1);
 RgbSplitSettings rgbSplitFromJson(const QJsonObject &adjustment, QSize size, const QPointF &origin = {},

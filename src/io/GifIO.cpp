@@ -173,9 +173,9 @@ bool GifIO::restoreMetadata(GifAnimation &a, const QJsonObject &obj, QString *er
     return a.valid() || fail();
 }
 
-bool GifIO::write(const Document &document, const QString &path, const QSize &size, bool loop, bool transparency, QString *error)
+bool GifIO::write(const Document &document, const QString &path, const QSize &size, bool loop, bool transparency, QString *error, const QColor &background)
 {
-    const auto bytes = encode(document, size, loop, transparency, error);
+    const auto bytes = encode(document, size, loop, transparency, error, {}, background);
     if (!bytes) return false;
     QSaveFile file(path);
     if (!file.open(QIODevice::WriteOnly) || file.write(*bytes) != bytes->size()) { if (error) *error = file.errorString(); file.cancelWriting(); return false; }
@@ -183,13 +183,11 @@ bool GifIO::write(const Document &document, const QString &path, const QSize &si
     return true;
 }
 
-std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &size, bool loop, bool transparency, QString *error,
-                                        const std::function<bool(int, int)> &progress)
+std::optional<GifIO::Schedule> GifIO::schedule(const Document &document, QString *error)
 {
-    const auto fail = [&](const QString &s) -> std::optional<QByteArray> { if (error) *error = s; return std::nullopt; };
-    if (size.isEmpty() || size.width() > DocumentLimits::maxSide || size.height() > DocumentLimits::maxSide || qint64(size.width()) * size.height() > DocumentLimits::maxSurfacePixels) return fail(QStringLiteral("Invalid GIF export size."));
-    struct Track { int layer; QVector<int> starts; int end = 0; };
-    QVector<Track> tracks; QSet<int> boundaries{0}; int end = 0;
+    const auto fail = [&](const QString &s) -> std::optional<Schedule> { if (error) *error = s; return std::nullopt; };
+    Schedule result;
+    QVector<Track> &tracks = result.tracks; QSet<int> boundaries{0}; int &end = result.end;
     for (int i = 0; i < document.layers.size(); ++i) {
         const auto &layer = document.layers[i];
         if (!layer.gif || !LayerRenderer::effectivelyVisible(document, layer)) continue;
@@ -201,7 +199,7 @@ std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &s
     if (tracks.isEmpty()) end = 10;
     boundaries.insert(end);
     QList<int> sorted = boundaries.values(); std::sort(sorted.begin(), sorted.end());
-    QVector<int> starts{0};
+    QVector<int> &starts = result.starts; starts = {0};
     for (int b : sorted) if (b < end && b - starts.last() >= 2 && end - b >= 2) starts.append(b);
     // GIF's 16-bit delay field also limits a long hold after merging different timelines.
     for (int i = 0; i < starts.size(); ++i) {
@@ -209,6 +207,17 @@ std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &s
         if (next - starts[i] > 65535) starts.insert(i + 1, starts[i] + 65533);
         if (starts.size() > 4096) return fail(QStringLiteral("The composed animation exceeds 4096 frames."));
     }
+    return result;
+}
+
+std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &size, bool loop, bool transparency, QString *error,
+                                        const std::function<bool(int, int)> &progress, const QColor &background)
+{
+    const auto fail = [&](const QString &s) -> std::optional<QByteArray> { if (error) *error = s; return std::nullopt; };
+    if (size.isEmpty() || size.width() > DocumentLimits::maxSide || size.height() > DocumentLimits::maxSide || qint64(size.width()) * size.height() > DocumentLimits::maxSurfacePixels) return fail(QStringLiteral("Invalid GIF export size."));
+    const auto timeline = schedule(document, error);
+    if (!timeline) return std::nullopt;
+    const auto &[tracks, starts, end] = *timeline;
     QByteArray bytes; QBuffer file(&bytes); file.open(QIODevice::WriteOnly);
     int code = 0;
     auto *gif = EGifOpen(&file, [](GifFileType *g, const GifByteType *data, int count) -> int { return int(static_cast<QBuffer *>(g->UserData)->write(reinterpret_cast<const char *>(data), count)); }, &code);
@@ -234,7 +243,7 @@ std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &s
         }
         if (!ok) break;
         QImage image = DeepImage::dithered(LayerRenderer::flattened(current)).scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        if (!transparency) { QImage flat(size, QImage::Format_RGB32); flat.fill(Qt::white); QPainter p(&flat); p.drawImage(0, 0, image); p.end(); image = flat; }
+        if (!transparency) { QImage flat(size, QImage::Format_RGB32); flat.fill(background); QPainter p(&flat); p.drawImage(0, 0, image); p.end(); image = flat; }
         image = image.convertToFormat(QImage::Format_RGBA8888);
         const int count = size.width() * size.height();
         std::vector<GifByteType> r(count), g(count), b(count), indices(count);
@@ -242,8 +251,8 @@ std::optional<QByteArray> GifIO::encode(const Document &document, const QSize &s
             const auto *p = image.constScanLine(y) + x * 4; const int i = y * size.width() + x;
             r[i] = p[0]; g[i] = p[1]; b[i] = p[2];
         }
-        // Reserve one palette entry for transparent pixels; full frames dispose to background.
-        GifColorType colors[256]{}; int colorCount = transparency ? 128 : 256;
+        // One palette entry is kept for transparent pixels; full frames dispose to background.
+        GifColorType colors[256]{}; int colorCount = transparency ? 255 : 256;
         if (GifQuantizeBuffer(size.width(), size.height(), &colorCount, r.data(), g.data(), b.data(), indices.data(), colors) == GIF_ERROR) { ok = false; break; }
         const int transparent = transparency ? 255 : NO_TRANSPARENT_COLOR;
         if (transparency) for (int y = 0; y < size.height(); ++y) for (int x = 0; x < size.width(); ++x)

@@ -156,7 +156,7 @@ QString adjustmentJsonError(const QJsonObject &adjustment)
         const auto f = adjustment.value("filterLayerSettings").toObject();
         struct Range { const char *key; double lo, hi; };
         for (const auto &r : {Range{"progressiveFrom", 0, 250}, Range{"progressiveTo", 0, 250},
-            Range{"bloomAmount", 0, 100}, Range{"bloomRadius", 1, 150}, Range{"rgbSplitDistance", 0, 200},
+            Range{"bloomAmount", 0, 100}, Range{"bloomRadius", 1, 150}, Range{"bloomThreshold", 0, 100}, Range{"rgbSplitDistance", 0, 200},
             Range{"rgbSplitBlur", 0, 400}, Range{"rgbSplitAngle", -180, 180}, Range{"rgbSplitReach", 1, 1000000}}) {
             const auto v = f.value(QLatin1String(r.key));
             if (!v.isUndefined() && (!finite(v) || v.toDouble() < r.lo || v.toDouble() > r.hi)) return QStringLiteral("Filter layer parameter out of range: %1").arg(QLatin1String(r.key));

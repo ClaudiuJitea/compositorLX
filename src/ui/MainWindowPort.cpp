@@ -1,8 +1,10 @@
 #include "ui/MainWindow.h"
 #include "ui/CanvasWidget.h"
+#include "ui/FilterMenuSettings.h"
 #include "ui/ShortcutManager.h"
 #include "ui/ColorPickerDialog.h"
 #include "ui/SegmentedControl.h"
+#include "ui/EditorStyle.h"
 #include <QGraphicsView>
 #include <QGraphicsScene>
 #include <QGraphicsPixmapItem>
@@ -15,17 +17,43 @@
 #include <QDialogButtonBox>
 #include <QDoubleSpinBox>
 #include <QFormLayout>
+#include <QPointer>
+#include <QProgressBar>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenuBar>
+#include <QMouseEvent>
 #include <QPainter>
+#include <QtMath>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QShortcut>
+#include "io/MovieExporter.h"
 #include "io/PSDWriter.h"
 #include <QDir>
 #include <QLineF>
 #include <QVBoxLayout>
+#include "io/ImageExporter.h"
+#include "io/GifIO.h"
+#include "io/ChannelPack.h"
+#include "io/PrintExporter.h"
+#include "io/HdrImage.h"
+#include "io/CMYK.h"
+#include "core/GifPlayback.h"
+#include <QElapsedTimer>
+#include <QFutureWatcher>
+#include <QStyle>
+#include <QtConcurrent>
+#include <atomic>
+#include <QFileDialog>
+#include <QLabel>
+#include <QMessageBox>
+#include <QScrollArea>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QPushButton>
+#include <QFileInfo>
+#include <QSettings>
 
 namespace compositor
 {
@@ -36,6 +64,7 @@ class ExportPreviewView final : public QGraphicsView
   public:
     using QGraphicsView::QGraphicsView;
     std::function<void()> resized;
+    std::function<void()> doubleClicked;
 
   protected:
     void resizeEvent(QResizeEvent *event) override
@@ -44,7 +73,105 @@ class ExportPreviewView final : public QGraphicsView
         if (resized)
             resized();
     }
+    void mouseDoubleClickEvent(QMouseEvent *event) override
+    {
+        if (event->button() == Qt::LeftButton && doubleClicked)
+            doubleClicked();
+    }
+    // The checkerboard lies behind the picture alone, at one size however far it's zoomed (mac JPEGPreview).
+    void drawBackground(QPainter *painter, const QRectF &) override
+    {
+        const theme::PaintedColors colors = theme::paintedColors(palette());
+        QPixmap tile(20, 20);
+        tile.fill(colors.checkerLight);
+        {
+            QPainter p(&tile);
+            p.fillRect(0, 0, 10, 10, colors.checkerDark);
+            p.fillRect(10, 10, 10, 10, colors.checkerDark);
+        }
+        painter->save();
+        painter->resetTransform();
+        painter->fillRect(viewport()->rect(), QColor(31, 31, 31));
+        if (scene()) {
+            const QRectF picture = viewportTransform().mapRect(scene()->sceneRect());
+            painter->setClipRect(QRect(QPoint(qCeil(picture.left()), qCeil(picture.top())), QPoint(qFloor(picture.right()) - 1, qFloor(picture.bottom()) - 1)));
+            painter->drawTiledPixmap(picture.toAlignedRect(), tile);
+        }
+        painter->restore();
+    }
 };
+
+namespace exportKinds {
+enum Kind { Png, Jpeg, Pdf, Exr, Tiff, Gif, Pack, Psd, Webp, Mov };
+}
+// Everything a still export's bytes depend on, besides the document.
+struct StillRequest {
+    int kind = 0;
+    QSize size;
+    bool sixteenBit = false;
+    int quality = 0;
+    QRgb matte = 0;
+    std::optional<CMYKProfile> profile;   // written as CMYK
+    std::array<ChannelSource, 4> channels;
+    bool operator==(const StillRequest &o) const
+    {
+        for (int c = 0; c < 4; ++c) if (channels[c].layer != o.channels[c].layer || channels[c].white != o.channels[c].white) return false;
+        return kind == o.kind && size == o.size && sixteenBit == o.sixteenBit && quality == o.quality && matte == o.matte && profile == o.profile;
+    }
+};
+struct StillFile { QByteArray data; QString error; };
+// The file Export As writes, from the flattened document (at its full depth for EXR and a 16-bit PNG).
+StillFile encodeStill(const Document &document, const QImage &flattened, const StillRequest &request)
+{
+    using namespace exportKinds;
+    StillFile file;
+    if (request.kind == Psd) {
+        file.data = PSDWriter::write(document, &file.error);
+        if (file.data.isEmpty() && file.error.isEmpty()) file.error = QObject::tr("Could not write the Photoshop file.");
+        return file;
+    }
+    if (request.kind == Pack) {
+        file.data = ChannelPack::png(ChannelPack::render(document, request.channels, request.size), document.resolution);
+        if (file.data.isEmpty()) file.error = QObject::tr("Could not render channel pack.");
+        return file;
+    }
+    QImage image = flattened.scaled(request.size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (request.kind == Jpeg || request.kind == Pdf || request.profile) {
+        QImage flat(image.size(), QImage::Format_RGB32);
+        flat.fill(request.matte);
+        QPainter p(&flat);
+        p.drawImage(0, 0, image);
+        p.end();
+        image = flat;
+    }
+    std::optional<QByteArray> bytes;
+    switch (request.kind) {
+    case Png:
+        bytes = ImageExporter::png(image, document.resolution, &file.error);
+        break;
+    case Jpeg:
+        if (request.profile)
+            bytes = PrintExporter::jpeg(image, document.resolution, request.quality, *request.profile, &file.error);
+        else if (const auto jpeg = ImageExporter::jpeg(image, request.quality, QColor::fromRgb(request.matte), document.resolution, &file.error))
+            bytes = jpeg->data;
+        break;
+    case Pdf:
+        bytes = PrintExporter::pdf(image, document.resolution, request.profile, &file.error);
+        break;
+    case Exr:
+        bytes = HdrImage::encode(image, &file.error);
+        break;
+    case Webp:
+        if (const auto encoded = ImageExporter::webp(image, request.quality / 100.0, &file.error)) bytes = encoded->data;
+        break;
+    case Tiff:
+        bytes = PrintExporter::tiff(image, document.resolution, request.profile, &file.error);
+        break;
+    }
+    if (bytes) file.data = *bytes;
+    if (file.data.isEmpty() && file.error.isEmpty()) file.error = QObject::tr("Could not render export preview.");
+    return file;
+}
 } // namespace
 void MainWindow::searchCommands()
 {
@@ -96,6 +223,19 @@ void MainWindow::searchCommands()
     for (QAction *action : menuBar()->actions())
         if (action->menu() && !skipped.contains(clean(action->text())))
             collect(action->menu(), clean(action->text()) + QStringLiteral(" › "));
+    // Filters hidden from the menus (Settings › Filters) have no item there: both ways of running them stay searchable.
+    const QSet<QString> hidden = FilterMenuSettings::hidden();
+    const QStringList *names[] = {&FilterMenuSettings::layerFilters(), &FilterMenuSettings::otherFilters()};
+    for (qsizetype group = 0; group < filterActions_.size(); ++group)
+        for (qsizetype i = 0; i < filterActions_[group].size(); ++i)
+            if (hidden.contains(names[group]->at(i))) commands.push_back({tr("Filter › %1…").arg(names[group]->at(i)), filterActions_[group][i]});
+    for (const QString &kind : FilterMenuSettings::layerFilters()) {
+        if (!hidden.contains(kind) || !session_.canSaveAdjustment(kind)) continue;
+        auto *action = new QAction(&dialog);
+        action->setEnabled(session_.canEditLayers());
+        connect(action, &QAction::triggered, this, [this, kind] { addAdjustmentLayer(kind); });
+        commands.push_back({tr("Layer › New Adjustment Layer › %1…").arg(kind), action});
+    }
     // Commands that live on buttons rather than in the menu bar: adding a layer mask, as the mask button does.
     const bool hasSelection = document_ && document_->selection.has_value();
     const bool canAddMask = session_.canEditMask() && session_.activeLayer() && session_.activeLayer()->mask.isNull();
@@ -251,203 +391,8 @@ void MainWindow::searchCommands()
     if (dialog.exec() == QDialog::Accepted && chosen)
         chosen->trigger();
 }
-void MainWindow::scanlinesDialog()
-{
-    const auto *layer = session_.activeLayer();
-    if (!layer || layer->image.isNull())
-        return;
-    const Layer original = *layer;
-    const QUuid id = layer->id;
-    QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("scanlinesDialog"));
-    dialog.setWindowTitle(tr("Scanlines"));
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-    layout->addLayout(form);
-    ScanlinesSettings settings = scanlinesSettings_;
-    const auto field = [&](const QString &title, const QString &name, double &value, double lo, double hi) {
-        auto *spin = new QDoubleSpinBox(&dialog);
-        spin->setObjectName(name);
-        spin->setRange(lo, hi);
-        spin->setValue(value);
-        form->addRow(title, spin);
-        connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog,
-                [&value](double v) { value = v; });
-        return spin;
-    };
-    field(tr("Spacing"), QStringLiteral("scanSpacing"), settings.lineSpacing, 2, 32);
-    field(tr("Thickness"), QStringLiteral("scanThickness"), settings.thickness, 5, 100);
-    field(tr("Black Level"), QStringLiteral("scanBlackLevel"), settings.blackLevel, 0, 100);
-    field(tr("Glow"), QStringLiteral("scanGlow"), settings.glow, 0, 100);
-    field(tr("Dots by Tone"), QStringLiteral("scanDots"), settings.dots, 0, 100);
-    field(tr("Wobble"), QStringLiteral("scanWobble"), settings.wobble, 0, 64);
-    field(tr("Displace"), QStringLiteral("scanDisplace"), settings.displace, -100, 100);
-    field(tr("Smoothness"), QStringLiteral("scanSmoothness"), settings.smoothness, 0, 100);
-    field(tr("Threshold"), QStringLiteral("scanThreshold"), settings.threshold, 0, 100);
-    field(tr("Color Split"), QStringLiteral("scanSplit"), settings.split, 0, 16);
-    field(tr("Density"), QStringLiteral("scanDensity"), settings.density, -100, 100);
-    field(tr("Contrast"), QStringLiteral("scanContrast"), settings.contrast, -100, 100);
-    auto *colors = new QComboBox(&dialog);
-    colors->addItems({tr("Black & White"), tr("Two Colors"), tr("Original Colors")});
-    colors->setCurrentIndex(int(settings.colors));
-    form->addRow(tr("Colors"), colors);
-    settings.dark = {session_.foregroundColor().redF(), session_.foregroundColor().greenF(),
-                     session_.foregroundColor().blueF()};
-    settings.light = {session_.backgroundColor().redF(), session_.backgroundColor().greenF(),
-                      session_.backgroundColor().blueF()};
-    connect(colors, &QComboBox::currentIndexChanged, &dialog,
-            [&](int i) { settings.colors = DitherColors(i); });
-    auto *enabled = new QCheckBox(tr("Preview"), &dialog);
-    enabled->setChecked(true);
-    layout->addWidget(enabled);
-    auto *timer = new QTimer(&dialog);
-    timer->setSingleShot(true);
-    timer->setInterval(60);
-    session_.beginEdit(QStringLiteral("Scanlines"));
-    const auto preview = [&] {
-        if (enabled->isChecked())
-            previewFilter(&dialog, id, original, [value = settings](EditorSession &s) { return s.applyScanlines(value); });
-        else
-            session_.rollbackLayer(id, original);
-        canvas_->invalidateDocument();
-    };
-    connect(timer, &QTimer::timeout, &dialog, preview);
-    for (auto *spin : dialog.findChildren<QDoubleSpinBox *>())
-        connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), timer, qOverload<>(&QTimer::start));
-    connect(enabled, &QCheckBox::toggled, &dialog, [&] { timer->start(); });
-    connect(colors, &QComboBox::currentIndexChanged, &dialog, [&] { timer->start(); });
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    preview();
-    const int result = runPortDialog(dialog);
-    timer->stop();
-    session_.rollbackLayer(id, original);
-    if (result == QDialog::Accepted) {
-        session_.applyScanlines(settings);
-        scanlinesSettings_ = settings;
-    }
-    session_.endEdit();
-    syncDocumentViews();
-}
-void MainWindow::progressiveBlurDialog()
-{
-    if (session_.activeLayer() && session_.activeLayer()->adjustment.value("kind").toString() == "Progressive Blur") { filterLayerDialog("Progressive Blur"); return; }
-    const auto *layer = session_.activeLayer();
-    if (!layer || layer->image.isNull())
-        return;
-    const Layer original = *layer;
-    const QUuid id = layer->id;
-    ProgressiveBlurSettings settings;
-    const auto box = layer->transform;
-    settings.start = box.origin + QPointF(box.size.width() / 2, box.size.height() * .35);
-    settings.end = box.origin + QPointF(box.size.width() / 2, box.size.height());
-    QDialog dialog(this);
-    dialog.setObjectName(QStringLiteral("progressiveBlurDialog"));
-    dialog.setWindowTitle(tr("Progressive Blur"));
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-    layout->addLayout(form);
-    auto *from = new QDoubleSpinBox(&dialog), *to = new QDoubleSpinBox(&dialog);
-    from->setObjectName(QStringLiteral("progressiveFrom"));
-    to->setObjectName(QStringLiteral("progressiveTo"));
-    for (auto *spin : {from, to})
-        spin->setRange(0, 250);
-    to->setValue(20);
-    form->addRow(tr("From"), from);
-    form->addRow(tr("To"), to);
-    auto *radial = new QCheckBox(tr("Radial"), &dialog), *inverted = new QCheckBox(tr("Invert"), &dialog),
-         *enabled = new QCheckBox(tr("Preview"), &dialog);
-    enabled->setChecked(true);
-    layout->addWidget(radial);
-    layout->addWidget(inverted);
-    layout->addWidget(enabled);
-    auto *timer = new QTimer(&dialog);
-    timer->setSingleShot(true);
-    timer->setInterval(70);
-    session_.beginEdit(QStringLiteral("Progressive Blur"));
-    const auto preview = [&] {
-        settings.from = from->value();
-        settings.to = to->value();
-        settings.radial = radial->isChecked();
-        settings.inverted = inverted->isChecked();
-        if (enabled->isChecked())
-            previewFilter(&dialog, id, original, [value = settings](EditorSession &s) { return s.applyProgressiveBlur(value); });
-        else
-            session_.rollbackLayer(id, original);
-        canvas_->invalidateDocument();
-    };
-    connect(timer, &QTimer::timeout, &dialog, preview);
-    for (auto *spin : {from, to})
-        connect(spin, qOverload<double>(&QDoubleSpinBox::valueChanged), timer, qOverload<>(&QTimer::start));
-    for (auto *check : {radial, inverted, enabled})
-        connect(check, &QCheckBox::toggled, &dialog, [&] { timer->start(); });
-    canvas_->setProbeMode(true);
-    canvas_->probeOverlay = [&](QPainter &p, const QRectF &rect, double zoom) {
-        CanvasWidget::paintProgressiveLine(p, rect.topLeft() + settings.start * zoom, rect.topLeft() + settings.end * zoom, settings.radial);
-    };
-    bool movesStart = false;
-    // Grabs the blurred end or the sharp start within 10 screen pixels, else starts a new line sharp at the pointer
-    // (mac EditorCanvas.beginProgressiveDrag).
-    const auto press = connect(canvas_, &CanvasWidget::probePressed, &dialog, [&](QPointF point) {
-        const double threshold = 10 / std::max(.001, canvas_->zoom());
-        if (QLineF(point, settings.end).length() <= threshold) movesStart = false;
-        else if (QLineF(point, settings.start).length() <= threshold) movesStart = true;
-        else { settings.start = settings.end = point; movesStart = false; }
-        canvas_->update();
-        timer->start();
-    });
-    const auto move = connect(canvas_, &CanvasWidget::probeMoved, &dialog, [&](QPointF point, bool dragging) {
-        if (dragging) {
-            if (movesStart)
-                settings.start = point;
-            else
-                settings.end = point;
-            canvas_->update();
-            timer->start();
-        }
-    });
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dialog);
-    layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    preview();
-    const int result = runPortDialog(dialog);
-    timer->stop();
-    disconnect(press);
-    disconnect(move);
-    canvas_->setProbeMode(false);
-    canvas_->probeOverlay = {};
-    session_.rollbackLayer(id, original);
-    if (result == QDialog::Accepted)
-        session_.applyProgressiveBlur(settings);
-    session_.endEdit();
-    syncDocumentViews();
-}
 } // namespace compositor
 
-#include "io/ImageExporter.h"
-#include "io/GifIO.h"
-#include "io/ChannelPack.h"
-#include "io/PrintExporter.h"
-#include "io/HdrImage.h"
-#include "io/CMYK.h"
-#include "core/GifPlayback.h"
-#include <QElapsedTimer>
-#include <QFutureWatcher>
-#include <QStyle>
-#include <QtConcurrent>
-#include <atomic>
-#include <QFileDialog>
-#include <QLabel>
-#include <QMessageBox>
-#include <QScrollArea>
-#include <QSignalBlocker>
-#include <QSpinBox>
-#include <QPushButton>
-#include <QFileInfo>
-#include <QSettings>
 
 namespace compositor
 {
@@ -457,12 +402,10 @@ void MainWindow::setupCMYK(QMenu *view)
     auto *proof = menu->addAction(tr("Proof Colors"));
     proof->setObjectName(QStringLiteral("cmdProofColors"));
     proof->setCheckable(true);
-    proof->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Y));
     addAction(proof);
     auto *gamut = menu->addAction(tr("Gamut Warning"));
     gamut->setObjectName(QStringLiteral("cmdGamutWarning"));
     gamut->setCheckable(true);
-    gamut->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_Y));
     addAction(gamut);
     const auto apply = [this, proof, gamut] {
         canvas_->setGamutWarning(gamut->isChecked(), proof->isChecked());
@@ -470,24 +413,12 @@ void MainWindow::setupCMYK(QMenu *view)
     };
     connect(proof, &QAction::toggled, this, [apply] { apply(); });
     connect(gamut, &QAction::toggled, this, [apply] { apply(); });
-    ShortcutManager::instance().registerAction(QStringLiteral("Menus:Proof Colors"), proof);
-    ShortcutManager::instance().registerAction(QStringLiteral("Menus:Gamut Warning"), gamut);
-    auto *profiles = menu->addMenu(tr("Proof Profile"));
-    const auto refresh = [profiles, apply] {
-        profiles->clear();
-        const auto chosen = CMYK::chosen();
-        for (const auto &p : CMYK::installed()) {
-            auto *action = profiles->addAction(p.name);
-            action->setCheckable(true);
-            action->setChecked(chosen && chosen->data == p.data);
-            QObject::connect(action, &QAction::triggered, profiles, [p, apply] {
-                CMYK::choose(p);
-                apply();
-            });
-        }
-    };
-    connect(profiles, &QMenu::aboutToShow, this, refresh);
-    auto *load = menu->addAction(tr("Load Profile…"));
+    ShortcutManager::instance().registerAction(QStringLiteral("Menus:CMYK Proof Colors"), proof);
+    ShortcutManager::instance().registerAction(QStringLiteral("Menus:CMYK Gamut Warning"), gamut);
+    menu->addSeparator();
+    auto *profiles = menu->addMenu(tr("Profile"));
+    profiles->setObjectName(QStringLiteral("cmykProfiles"));
+    auto *load = new QAction(tr("Load Profile…"), this);
     load->setObjectName(QStringLiteral("cmdLoadCMYKProfile"));
     connect(load, &QAction::triggered, this, [this, apply] {
         const QString path =
@@ -499,6 +430,29 @@ void MainWindow::setupCMYK(QMenu *view)
         else
             apply();
     });
+    const auto refresh = [profiles, load, apply] {
+        profiles->clear();
+        const auto available = CMYK::installed();
+        const auto chosen = CMYK::chosen(available);
+        for (const auto &p : available) {
+            auto *action = profiles->addAction(p.name);
+            action->setCheckable(true);
+            action->setChecked(chosen && chosen->data == p.data);
+            QObject::connect(action, &QAction::triggered, profiles, [p, apply] {
+                CMYK::choose(p);
+                apply();
+            });
+        }
+        profiles->addSeparator();
+        profiles->addAction(load);
+    };
+    refresh();
+    connect(profiles, &QMenu::aboutToShow, this, refresh);
+}
+void MainWindow::adoptCMYK(const CMYKProfile &profile)
+{
+    const CMYKProfile kept = CMYK::adopt(profile);
+    if (canvas_->proofProfile()) canvas_->setProofProfile(kept);
 }
 void MainWindow::exportAsDialog(bool jpegDefault)
 {
@@ -525,14 +479,6 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     preview->setDragMode(QGraphicsView::ScrollHandDrag);
     auto *scene = new QGraphicsScene(preview);
     preview->setScene(scene);
-    QImage checks(16, 16, QImage::Format_RGB32);
-    {
-        QPainter p(&checks);
-        p.fillRect(checks.rect(), QColor(228, 228, 228));
-        p.fillRect(0, 0, 8, 8, QColor(188, 188, 188));
-        p.fillRect(8, 8, 8, 8, QColor(188, 188, 188));
-    }
-    preview->setBackgroundBrush(QBrush(QPixmap::fromImage(checks)));
     layout->addWidget(preview, 1);
     auto *zoomRow = new QHBoxLayout;
     // With an animated GIF, the preview plays the file as written; this pauses and resumes it (mac ExportAsSheet).
@@ -543,65 +489,103 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     bool fitPreview = true;
     preview->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     preview->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    preview->resized = [&] {
-        if (fitPreview)
-            preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
+    // Fit, or 100% (one pixel of the export is one of the screen) and the steps around it; double-click switches between
+    // the two (mac JPEGPreview).
+    static constexpr double zoomSteps[] = {0.25, 0.5, 1, 2, 4, 8};
+    QGraphicsPixmapItem *shownItem = nullptr;
+    const auto shownZoom = [&] { return preview->transform().m11() * preview->devicePixelRatioF(); };
+    const auto zoomStep = [&](int direction) -> std::optional<double> {
+        const double zoom = shownZoom();
+        if (direction > 0) {
+            for (double step : zoomSteps) if (step > zoom * 1.001) return step;
+        } else {
+            for (int i = int(std::size(zoomSteps)) - 1; i >= 0; --i) if (zoomSteps[i] < zoom * 0.999) return zoomSteps[i];
+        }
+        return std::nullopt;
     };
-    for (const QString &label : {tr("Fit"), tr("100%"), QStringLiteral("−"), QStringLiteral("+")}) {
-        auto *button = new QPushButton(label, &dialog);
-        zoomRow->addWidget(button);
-        connect(button, &QPushButton::clicked, &dialog, [&, label] {
-            if (label == tr("Fit")) {
-                fitPreview = true;
-                preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
-            } else if (label == tr("100%")) {
-                fitPreview = false;
-                preview->resetTransform();
-            } else {
-                fitPreview = false;
-                preview->scale(label == QStringLiteral("+") ? 1.5 : 1 / 1.5,
-                               label == QStringLiteral("+") ? 1.5 : 1 / 1.5);
-            }
-        });
-    }
+    auto *fitButton = new QPushButton(tr("Fit"), &dialog), *actualButton = new QPushButton(tr("100%"), &dialog);
+    auto *zoomOutButton = new QPushButton(QStringLiteral("−"), &dialog), *zoomInButton = new QPushButton(QStringLiteral("+"), &dialog);
+    fitButton->setObjectName(QStringLiteral("exportFit"));
+    actualButton->setObjectName(QStringLiteral("exportActual"));
+    zoomOutButton->setObjectName(QStringLiteral("exportZoomOut"));
+    zoomInButton->setObjectName(QStringLiteral("exportZoomIn"));
+    zoomOutButton->setAccessibleName(tr("Zoom Out"));
+    zoomInButton->setAccessibleName(tr("Zoom In"));
+    const auto showZoom = [&] {
+        const int percent = qRound(shownZoom() * 100);
+        fitButton->setEnabled(!fitPreview);
+        fitButton->setToolTip(tr("Show the whole image"));
+        actualButton->setToolTip(tr("One pixel of the export is one pixel of the screen"));
+        zoomInButton->setEnabled(zoomStep(1).has_value());
+        zoomOutButton->setEnabled(zoomStep(-1).has_value());
+        zoomInButton->setToolTip(tr("Zoom in, now %1%. At 100% each pixel of the export is one pixel of the screen").arg(percent));
+        zoomOutButton->setToolTip(tr("Zoom out, now %1%").arg(percent));
+        // Its own pixels from 100% up, so what the format did to them shows as it is.
+        if (shownItem) shownItem->setTransformationMode(!fitPreview && percent >= 100 ? Qt::FastTransformation : Qt::SmoothTransformation);
+    };
+    const auto zoomTo = [&](std::optional<double> zoom) {
+        fitPreview = !zoom;
+        if (zoom) {
+            const QPointF middle = preview->viewportTransform().inverted().map(QRectF(preview->viewport()->rect()).center());
+            const double scale = *zoom / preview->devicePixelRatioF();
+            preview->setTransform(QTransform::fromScale(scale, scale));
+            preview->centerOn(middle);
+        } else preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
+        showZoom();
+        preview->viewport()->update();
+    };
+    preview->setToolTip(tr("Enabled masks apply here, as on the canvas. Drag or scroll to move around; double-click switches between Fit and 100%."));
+    preview->resized = [&] { if (fitPreview) zoomTo(std::nullopt); };
+    preview->doubleClicked = [&] { zoomTo(fitPreview ? std::optional<double>(1) : std::nullopt); };
+    const auto zoomBy = [&](int direction) { if (const auto step = zoomStep(direction)) zoomTo(step); };
+    connect(fitButton, &QPushButton::clicked, &dialog, [&] { zoomTo(std::nullopt); });
+    connect(actualButton, &QPushButton::clicked, &dialog, [&] { zoomTo(1); });
+    connect(zoomOutButton, &QPushButton::clicked, &dialog, [&] { zoomBy(-1); });
+    connect(zoomInButton, &QPushButton::clicked, &dialog, [&] { zoomBy(1); });
+    for (auto *button : {fitButton, actualButton, zoomOutButton, zoomInButton}) { button->setAutoDefault(false); zoomRow->addWidget(button); }
+    // The View menu's zoom keys zoom this preview while it's open.
+    for (const auto &[name, button] : {std::pair{"cmdFit", fitButton}, {"cmdActual", actualButton}, {"cmdZoomIn", zoomInButton}, {"cmdZoomOut", zoomOutButton}})
+        if (auto *action = findChild<QAction *>(QLatin1String(name)))
+            for (const QKeySequence &keys : action->shortcuts())
+                connect(new QShortcut(keys, &dialog), &QShortcut::activated, button, &QAbstractButton::click);
     zoomRow->addStretch();
     layout->addLayout(zoomRow);
     auto *form = new QFormLayout;
     layout->addLayout(form);
     auto *format = new QComboBox(&dialog);
     format->setObjectName(QStringLiteral("exportFormat"));
-    enum Kind { Png, Jpeg, Pdf, Exr, Tiff, Gif, Pack, Psd, Webp };
-    // JPEG and PNG first, as on macOS, then TIFF, PDF and (with an HDR layer) EXR.
+    using namespace exportKinds;
+    // In macOS's order: the everyday formats first, JPEG before PNG; GIF after PDF, as fewer need it, then MOV, only with a movie layer, and EXR, only with an HDR one.
     format->addItem(tr("JPEG"), Jpeg);
     format->addItem(tr("PNG"), Png);
-    // WebP for the web (mac 1.9.3), after the everyday two.
     format->addItem(tr("WebP"), Webp);
     format->addItem(tr("TIFF"), Tiff);
-    format->addItem(tr("Channel Pack (PNG)"), Pack);
     format->addItem(tr("PDF"), Pdf);
     format->addItem(tr("GIF"), Gif);
+    const bool hasMovie = MovieExporter::isAvailable() && !MovieExporter::movieLayers(*document_).isEmpty();
+    if (hasMovie)
+        format->addItem(tr("MOV"), Mov);
     if (hasHDR)
-        format->addItem(tr("OpenEXR"), Exr);
+        format->addItem(tr("EXR"), Exr);
+    format->addItem(tr("Channel Pack (PNG)"), Pack);
     // The layers, for Photoshop and After Effects; last, as an interchange format (mac a0cc980).
     format->addItem(tr("PSD"), Psd);
-    format->setToolTip(tr("Other formats: WebP for the web, TIFF, PDF and GIF%1, Channel Pack for game textures, and PSD to keep the layers for Photoshop")
-                           .arg(hasHDR ? tr(", EXR to keep light brighter than white") : QString()));
+    format->setToolTip(tr("Other formats: WebP for the web, TIFF, PDF and GIF%1%2, Channel Pack for game textures, and PSD to keep the layers for Photoshop")
+                           .arg(hasMovie ? tr(", MOV to play a movie layer") : QString(), hasHDR ? tr(", EXR to keep light brighter than white") : QString()));
     // The format this document was last exported in; else, for a document begun as an image, that image's format; else
     // the one last used in any document, remembered between launches (mac 2facf90).
     const QStringList kindExtensions{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("pdf"),
                                      QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("pack"),
-                                     QStringLiteral("psd"), QStringLiteral("webp")};
+                                     QStringLiteral("psd"), QStringLiteral("webp"), QStringLiteral("mov")};
     const QString remembered = QSettings().value(QStringLiteral("lastExportFormat"), QStringLiteral("png")).toString();
     const QString starting = !session_.exportedFormat.isEmpty() ? session_.exportedFormat
         : ImageExporter::startingFormat(session_.sourceImagePath, document_->projectPath, remembered);
     const int lastFormat = std::max(0, int(kindExtensions.indexOf(starting)));
-    const int startFormat = jpegDefault ? Jpeg : lastFormat == Exr && !hasHDR ? Png : lastFormat;
+    const int startFormat = jpegDefault ? Jpeg : (lastFormat == Exr && !hasHDR) || (lastFormat == Mov && !hasMovie) ? Png : lastFormat;
     format->setCurrentIndex(std::max(0, format->findData(startFormat)));
     const auto kind = [format] { return format->currentData().toInt(); };
+    constexpr int movieWritten = 2;   // the dialog's result once a movie is in its place
     form->addRow(tr("Format"), format);
-    auto *gifLoop = new QCheckBox(tr("Loop forever"), &dialog); gifLoop->setChecked(true);
-    auto *gifTransparent = new QCheckBox(tr("Transparency"), &dialog); gifTransparent->setChecked(true);
-    form->addRow(gifLoop); form->addRow(gifTransparent);
     std::array<QComboBox *, 4> channels{};
     const QStringList channelNames{"Red", "Green", "Blue", "Alpha"};
     for (int c = 0; c < 4; ++c) {
@@ -626,24 +610,36 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         spin->setRange(1, DocumentLimits::maxSide);
     width->setValue(original.width());
     height->setValue(original.height());
-    form->addRow(tr("Width"), width);
-    form->addRow(tr("Height"), height);
+    width->setToolTip(tr("Width in pixels; the height follows, keeping the proportions"));
+    height->setToolTip(tr("Height in pixels; the width follows, keeping the proportions"));
     auto *lock = new QCheckBox(tr("Keep Aspect Ratio"), &dialog);
+    lock->setObjectName(QStringLiteral("exportKeepAspect"));
     lock->setChecked(true);
     auto *scale = new QComboBox(&dialog);
     scale->setObjectName(QStringLiteral("exportScale"));
     scale->setToolTip(tr("Scale the export: the document stays as it is"));
     for (int percent : {25, 50, 75, 100, 200})
         scale->addItem(QStringLiteral("%1%").arg(percent), percent);
-    scale->setCurrentIndex(3);
-    auto *sizeRow = new QHBoxLayout;
+    auto *sizeOptions = new QWidget(&dialog);
+    auto *sizeRow = new QHBoxLayout(sizeOptions);
+    sizeRow->setContentsMargins(0, 0, 0, 0);
+    sizeRow->addWidget(width);
+    sizeRow->addWidget(new QLabel(QStringLiteral("×"), sizeOptions));
+    sizeRow->addWidget(height);
+    sizeRow->addWidget(new QLabel(tr("px"), sizeOptions));
+    sizeRow->addWidget(scale);
     sizeRow->addWidget(lock);
     sizeRow->addStretch();
-    sizeRow->addWidget(scale);
-    auto *sizeOptions = new QWidget(&dialog);
-    sizeOptions->setLayout(sizeRow);
-    sizeRow->setContentsMargins(0, 0, 0, 0);
-    form->addRow(sizeOptions);
+    form->addRow(tr("Size"), sizeOptions);
+    // The menu names the export's size as it is, one of its steps or not.
+    scale->setEditable(false);
+    const auto showScale = [&] {
+        const int percent = qRound(100.0 * width->value() / original.width());
+        const int step = scale->findData(percent);
+        scale->setCurrentIndex(step);
+        scale->setPlaceholderText(QStringLiteral("%1%").arg(percent));
+    };
+    showScale();
     // What a Photoshop file changes: text and effects drawn as pixels, adjustment layers left out.
     auto *psdChanges = new QLabel(PSDWriter::summary(PSDWriter::notes(*document_)), &dialog);
     psdChanges->setObjectName(QStringLiteral("exportPsdChanges"));
@@ -668,7 +664,13 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     quality->setRange(0, 100);
     // JPEG's and WebP's quality from the last export, which the next one starts from. WebP at 100% is lossless.
     quality->setValue(std::clamp(QSettings().value(QStringLiteral("jpegExportQuality"), 85).toInt(), 0, 100));
+    quality->setSuffix(QStringLiteral("%"));
     form->addRow(tr("Quality"), quality);
+    auto *movieQuality = new QComboBox(&dialog);
+    movieQuality->setObjectName(QStringLiteral("exportMovieQuality"));
+    movieQuality->addItems({tr("High"), tr("Medium"), tr("Low")});
+    movieQuality->setToolTip(tr("Medium and Low make a smaller file at the same size in pixels"));
+    form->addRow(tr("Quality"), movieQuality);
     // A PNG at 16 bits a channel: off by default, it's about twice the size.
     auto *sixteenBit = new QCheckBox(tr("16 bits per channel"), &dialog);
     sixteenBit->setObjectName(QStringLiteral("exportSixteenBit"));
@@ -680,36 +682,193 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     form->addRow(tr("Color"), color);
     auto *profiles = new QComboBox(&dialog);
     auto available = CMYK::installed();
-    const auto chosen = CMYK::chosen();
+    const auto chosen = CMYK::chosen(available);
     if (chosen && std::none_of(available.cbegin(), available.cend(),
                                [&](const auto &p) { return p.data == chosen->data; }))
         available.prepend(*chosen);
     for (const auto &p : available)
         profiles->addItem(p.name);
-    form->addRow(tr("Profile"), profiles);
-    QColor matte = Qt::white;
-    auto *matteButton = new QPushButton(tr("Background Color…"), &dialog);
-    form->addRow(tr("Matte"), matteButton);
+    profiles->setObjectName(QStringLiteral("exportProfile"));
+    if (chosen) profiles->setCurrentIndex(std::max(0, profiles->findText(chosen->name)));
+    auto *loadProfile = new QPushButton(tr("Load Profile…"), &dialog);
+    loadProfile->setObjectName(QStringLiteral("exportLoadProfile"));
+    loadProfile->setAutoDefault(false);
+    loadProfile->setToolTip(tr("Use a CMYK ICC profile, such as the one your printer gave you"));
+    auto *profileRow = new QWidget(&dialog);
+    auto *profileLine = new QHBoxLayout(profileRow);
+    profileLine->setContentsMargins(0, 0, 0, 0);
+    profileLine->addWidget(profiles, 1);
+    profileLine->addWidget(loadProfile);
+    form->addRow(tr("Profile"), profileRow);
+    connect(loadProfile, &QPushButton::clicked, &dialog, [&] {
+        const QString path = QFileDialog::getOpenFileName(&dialog, tr("Load CMYK Profile"), {}, tr("ICC Profiles (*.icc *.icm)"));
+        if (path.isEmpty()) return;
+        const auto loaded = CMYK::load(path);
+        if (!loaded) { QMessageBox::warning(&dialog, tr("CMYK Profile"), tr("Choose a valid CMYK ICC profile.")); return; }
+        // View › CMYK › Profile's too, as there's one for proofing and export.
+        if (canvas_->proofProfile()) canvas_->setProofProfile(*loaded);
+        int at = int(std::find_if(available.cbegin(), available.cend(), [&](const auto &p) { return p.data == loaded->data; }) - available.cbegin());
+        if (at == available.size()) { available.append(*loaded); profiles->addItem(loaded->name); }
+        profiles->setCurrentIndex(at);
+    });
+    // The PDF page: the export's pixels at the document's resolution.
+    auto *page = new QLabel(&dialog);
+    page->setObjectName(QStringLiteral("exportPage"));
+    page->setForegroundRole(QPalette::PlaceholderText);
+    form->addRow(tr("Page"), page);
+    auto *gifLoop = new QCheckBox(tr("Forever"), &dialog); gifLoop->setChecked(true);
+    gifLoop->setObjectName(QStringLiteral("exportGifLoop"));
+    auto *gifTransparent = new QCheckBox(tr("Keep transparent areas"), &dialog); gifTransparent->setChecked(true);
+    gifTransparent->setObjectName(QStringLiteral("exportGifTransparent"));
+    gifTransparent->setToolTip(tr("GIF keeps fully transparent or opaque pixels; soft edges use a 50% threshold."));
+    form->addRow(tr("Loop"), gifLoop); form->addRow(tr("Transparency"), gifTransparent);
+    // How many frames the GIF has, and how long they last.
+    const auto gifSchedule = GifIO::schedule(*document_);
+    auto *gifFrames = new QLabel(&dialog);
+    gifFrames->setObjectName(QStringLiteral("exportGifFrames"));
+    gifFrames->setForegroundRole(QPalette::PlaceholderText);
+    if (!gifSchedule) gifFrames->setText(QStringLiteral("—"));
+    else if (gifSchedule->tracks.isEmpty()) gifFrames->setText(tr("1 frame · Still canvas"));
+    else {
+        const int count = int(gifSchedule->starts.size());
+        gifFrames->setText(tr("%1 %2 · %3 s").arg(count).arg(count == 1 ? tr("frame") : tr("frames"), QLocale().toString(gifSchedule->end / 100.0, 'g', 6)));
+    }
+    form->addRow(tr("Frames"), gifFrames);
+    const bool gifMoves = gifSchedule && std::any_of(gifSchedule->tracks.cbegin(), gifSchedule->tracks.cend(), [](const auto &track) { return track.starts.size() > 1; });
+    gifLoop->setEnabled(gifMoves);
+    // JPEG has no transparency, and a PDF's page shows through it, so both are filled with a color; a GIF has its own.
+    QColor matte = Qt::white, gifMatte = Qt::white;
+    auto *matteButton = new QPushButton(&dialog);
+    matteButton->setObjectName(QStringLiteral("exportBackground"));
+    matteButton->setAutoDefault(false);
+    matteButton->setFixedWidth(64);
+    matteButton->setToolTip(tr("Color that fills transparent areas"));
+    matteButton->setAccessibleName(tr("Export Background"));
+    form->addRow(tr("Background"), matteButton);
     auto *status = new QLabel(&dialog);
     status->setWordWrap(true);
     layout->addWidget(status);
+    status->setObjectName(QStringLiteral("exportStatus"));
     auto *summary = new QLabel(&dialog);
     summary->setObjectName(QStringLiteral("exportSummary"));
     layout->addWidget(summary);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    buttons->button(QDialogButtonBox::Save)->setText(tr("Export…"));
     layout->addWidget(buttons);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    // A movie takes a while: it's written from here, with its progress, rather than after the dialog closes.
+    auto *movieProgress = new QProgressBar(&dialog);
+    movieProgress->setObjectName(QStringLiteral("exportMovieProgress"));
+    movieProgress->setRange(0, 1000);
+    movieProgress->setTextVisible(false);
+    movieProgress->hide();
+    layout->insertWidget(layout->indexOf(buttons), movieProgress);
+    auto movieCancel = std::make_shared<std::atomic_bool>(false);
+    QFutureWatcher<QPair<bool, QString>> movieJob;
+    // Where the document is exported to: named after the project or the image it began as and, for an image, in its folder
+    // (mac exportName).
+    const auto askPath = [&](const QString &ext, QWidget *over) {
+        const QString folder = ImageExporter::exportFolder(document_->projectPath, session_.sourceImagePath);
+        const QString suggested = ImageExporter::exportName(document_->projectPath, session_.sourceImagePath, ext);
+        QString path = QFileDialog::getSaveFileName(over, tr("Export As"), folder.isEmpty() ? suggested : QDir(folder).filePath(suggested),
+                                                    tr("%1 files (*.%2)").arg(ext.toUpper(), ext));
+        if (!path.isEmpty() && QFileInfo(path).suffix().isEmpty())
+            path += QLatin1Char('.') + ext;
+        return path;
+    };
+    const auto exportMovie = [&] {
+        const QString path = askPath(QStringLiteral("mov"), &dialog);
+        if (path.isEmpty()) return;
+        session_.exportedFormat = QStringLiteral("mov");
+        QSettings().setValue(QStringLiteral("lastExportFormat"), QStringLiteral("mov"));
+        movieCancel->store(false);
+        movieProgress->setValue(0);
+        movieProgress->show();
+        for (int i = 0; i < form->rowCount(); ++i)
+            for (const auto role : {QFormLayout::FieldRole, QFormLayout::SpanningRole})
+                if (QLayoutItem *item = form->itemAt(i, role); item && item->widget()) item->widget()->setEnabled(false);
+        buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+        const QPointer<QProgressBar> bar(movieProgress);
+        movieJob.setFuture(QtConcurrent::run([snapshot = *document_, size = QSize(width->value(), height->value()), quality = MovieQuality(movieQuality->currentIndex()),
+                                              background = matte, path, cancel = movieCancel, bar] {
+            QString error;
+            const bool written = MovieExporter::write(snapshot, size, quality, background, path, &error, [cancel, bar](double done) {
+                QMetaObject::invokeMethod(qApp, [bar, done] { if (bar) bar->setValue(qRound(done * 1000)); }, Qt::QueuedConnection);
+                return !cancel->load();
+            });
+            return qMakePair(written, error);
+        }));
+    };
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] { if (kind() == Mov) exportMovie(); else dialog.accept(); });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, [&] { if (movieJob.isRunning()) movieCancel->store(true); else dialog.reject(); });
+    connect(&dialog, &QDialog::finished, &dialog, [&] { movieCancel->store(true); });
+    connect(&movieJob, &QFutureWatcherBase::finished, &dialog, [&] {
+        if (!dialog.isVisible()) return;
+        const auto [written, error] = movieJob.result();
+        if (written) { dialog.done(movieWritten); return; }
+        movieProgress->hide();
+        for (int i = 0; i < form->rowCount(); ++i)
+            for (const auto role : {QFormLayout::FieldRole, QFormLayout::SpanningRole})
+                if (QLayoutItem *item = form->itemAt(i, role); item && item->widget()) item->widget()->setEnabled(true);
+        gifLoop->setEnabled(gifMoves);
+        buttons->button(QDialogButtonBox::Save)->setEnabled(true);
+        status->setText(error);   // nothing when it was canceled
+    });
     auto *timer = new QTimer(&dialog);
     timer->setSingleShot(true);
     timer->setInterval(80);
     const auto source = [&] { return kind() == Exr || (kind() == Png && sixteenBit->isChecked()) ? deepOriginal : original; };
     const auto setRow = [form](QWidget *field, bool visible) { form->setRowVisible(field, visible); };
-    QString fileSize;
+    const auto supportsCMYK = [&] { return kind() == Jpeg || kind() == Pdf || kind() == Tiff; };
+    // CMYK is kept while another format shows, and off each time the dialog opens, as most exports are for screens.
+    const auto cmykProfile = [&]() -> std::optional<CMYKProfile> {
+        if (!supportsCMYK() || color->currentIndex() != 1 || profiles->currentIndex() < 0 || profiles->currentIndex() >= available.size()) return std::nullopt;
+        return available[profiles->currentIndex()];
+    };
+    QString fileSize, described;
+    // The file, written off the GUI thread as the settings change, so its size shows before it's saved; the same bytes are
+    // saved when nothing changed since (mac ExportAsSheet). One at a time: what changed meanwhile is written next.
+    std::optional<StillRequest> stillWanted, stillRunning, stillReady;
+    StillFile still;
+    QFutureWatcher<StillFile> stillWatcher;
+    const auto stillRequest = [&] {
+        StillRequest request;
+        request.kind = kind();
+        if (request.kind == Psd) return request;
+        request.size = QSize(width->value(), height->value());
+        if (request.kind == Pack) {
+            for (int c = 0; c < 4; ++c) { const auto id = channels[c]->currentData().toString(); request.channels[c] = {QUuid(id), id == QLatin1String("white")}; }
+            return request;
+        }
+        request.sixteenBit = request.kind == Png && hasDeep && sixteenBit->isChecked();
+        if (request.kind == Jpeg || request.kind == Webp) request.quality = quality->value();
+        request.profile = cmykProfile();
+        if (request.kind == Jpeg || request.kind == Pdf || request.profile) request.matte = matte.rgb();
+        return request;
+    };
+    const auto showStill = [&] {
+        const bool ready = stillReady && stillWanted && *stillReady == *stillWanted;
+        summary->setText(described + QStringLiteral("    ") + (!ready ? tr("Updating…") : still.error.isEmpty() ? QLocale().formattedDataSize(still.data.size()) : QString()));
+        if (ready && !still.error.isEmpty()) {
+            status->setText(still.error);
+            buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+        }
+    };
+    const auto startStill = [&] {
+        if (!stillWanted || stillRunning || (stillReady && *stillReady == *stillWanted)) return;
+        stillRunning = stillWanted;
+        stillWatcher.setFuture(QtConcurrent::run([document = *document_, image = source(), request = *stillWanted] { return encodeStill(document, image, request); }));
+    };
+    connect(&stillWatcher, &QFutureWatcherBase::finished, &dialog, [&] {
+        if (!stillRunning) return;
+        still = stillWatcher.result();
+        stillReady = std::exchange(stillRunning, std::nullopt);
+        startStill();
+        if (stillWanted) showStill();
+    });
     // The animated GIF, encoded off the GUI thread as the settings change (mac GIFExporter.encode), then played from
     // its own decoded frames, so the preview is the file that will be written.
     struct GifResult { QByteArray data; QVector<QImage> frames; QVector<qint64> durations; QString error; };
-    struct GifRequest { QSize size; bool loop = true, transparency = true; bool operator==(const GifRequest &) const = default; };
+    struct GifRequest { QSize size; bool loop = true, transparency = true; QRgb background = 0; bool operator==(const GifRequest &) const = default; };
     std::optional<GifRequest> gifReady, gifPending;   // what gifResult was encoded for, and what's being encoded
     GifResult gifResult;
     int gifGeneration = 0, gifIndex = 0;
@@ -717,7 +876,9 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     auto gifCancel = std::make_shared<std::atomic_bool>(false);
     QFuture<GifResult> gifFuture;
     QFutureWatcher<GifResult> gifWatcher;
-    QGraphicsPixmapItem *shownItem = nullptr;
+    const auto gifRequest = [&](const QSize &size) {
+        return GifRequest{size, gifLoop->isChecked(), gifTransparent->isChecked(), gifTransparent->isChecked() ? 0 : gifMatte.rgb()};
+    };
     GifPlayback gifPlayback;
     QElapsedTimer gifClock;
     auto *gifTimer = new QTimer(&dialog);
@@ -786,7 +947,7 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         startGif();
     });
     const auto encodeGif = [&](const QSize &size) {
-        const GifRequest request{size, gifLoop->isChecked(), gifTransparent->isChecked()};
+        const GifRequest request = gifRequest(size);
         if (gifReady && *gifReady == request) {
             showGifFrame(gifIndex);
             summary->setText(tr("Up to 256 colors · sRGB") + QStringLiteral("    ") + QLocale().formattedDataSize(gifResult.data.size()));
@@ -812,7 +973,7 @@ void MainWindow::exportAsDialog(bool jpegDefault)
                                                QObject::tr("Encoding frame %1 of %2…").arg(std::min(done + 1, total)).arg(total));
                 }, Qt::QueuedConnection);
                 return true;
-            });
+            }, QColor::fromRgb(request.background));
             if (!encoded) { result.error = cancel->load() ? QString() : error; return result; }
             result.data = *encoded;
             const auto animation = GifIO::read(result.data, &error);
@@ -833,28 +994,45 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         const int f = kind();
         if (f != Gif) { stopGifEncoding(); gifReady.reset(); gifResult = {}; updateGifPlay(); }
         for (auto *channel : channels) setRow(channel, f == Pack);
-        setRow(gifLoop, f == Gif); setRow(gifTransparent, f == Gif);
+        setRow(gifLoop, f == Gif); setRow(gifTransparent, f == Gif); setRow(gifFrames, f == Gif);
         // A Photoshop file keeps every layer as it is, at the document's size.
-        setRow(width, f != Psd); setRow(height, f != Psd); setRow(sizeOptions, f != Psd);
+        setRow(sizeOptions, f != Psd);
         setRow(psdChanges, f == Psd && !psdChanges->text().isEmpty());
         if (f == Psd) { const QSignalBlocker a(width), b(height); width->setValue(original.width()); height->setValue(original.height()); }
-        setRow(color, f != Psd); setRow(profiles, f != Psd);
-        const bool supportsCMYK = f == Jpeg || f == Pdf || f == Tiff;
+        showScale();
+        setRow(color, supportsCMYK());
+        const bool cmyk = supportsCMYK() && color->currentIndex() == 1;
+        const auto profile = cmykProfile();
+        setRow(profileRow, cmyk);
         setRow(quality, f == Jpeg || f == Webp);
+        setRow(movieQuality, f == Mov);
         quality->setToolTip(f == Webp ? tr("At 100%, WebP is lossless: every pixel is kept, as in a PNG.") : QString());
         setRow(sixteenBit, f == Png && hasDeep);
-        color->setEnabled(supportsCMYK);
-        if (!supportsCMYK)
-            color->setCurrentIndex(0);
-        profiles->setEnabled(color->currentIndex() == 1);
-        quality->setEnabled(f == Jpeg || f == Webp);
+        const double dpi = document_->resolution > 0 ? document_->resolution : 72;
+        const auto inches = [&](int pixels) { return QLocale().toString(std::round(pixels / dpi * 100) / 100, 'g', 8); };
+        page->setText(tr("%1 × %2 in at %3 DPI").arg(inches(width->value()), inches(height->value())).arg(qRound(dpi)));
+        setRow(page, f == Pdf);
+        const QColor background = f == Gif ? gifMatte : matte;
+        matteButton->setStyleSheet(QStringLiteral("background-color: %1;").arg(background.name()));
+        setRow(matteButton, f == Jpeg || f == Pdf || f == Mov || cmyk || (f == Gif && !gifTransparent->isChecked()));
+        stillWanted.reset();
         if (f == Webp && std::max(width->value(), height->value()) > ImageExporter::webpMaxSide()) {
             buttons->button(QDialogButtonBox::Save)->setEnabled(false);
             status->setText(tr("WebP images can be up to 16,383 pixels on a side. Export a smaller size."));
             return;
         }
+        qint64 movieSize = 0;
+        if (f == Mov) {
+            QString error;
+            movieSize = MovieExporter::estimatedSize(*document_, QSize(width->value(), height->value()), &error);
+            if (movieSize <= 0) {
+                buttons->button(QDialogButtonBox::Save)->setEnabled(false);
+                status->setText(error);
+                return;
+            }
+        }
         const bool valid = qint64(width->value()) * height->value() <= DocumentLimits::maxSurfacePixels &&
-                           (color->currentIndex() != 1 || !available.isEmpty());
+                           (!cmyk || profile);
         buttons->button(QDialogButtonBox::Save)->setEnabled(valid);
         status->setText(
             valid ? QString()
@@ -866,7 +1044,7 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         QImage shown = f == Pack ? pack(size) : source().scaled(size, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
         if (f == Pack) for (int y = 0; y < shown.height(); ++y) for (int x = 0; x < shown.width(); ++x) shown.scanLine(y)[x * 4 + 3] = 255;
         if (shown.isNull()) { status->setText(tr("Could not render export preview.")); buttons->button(QDialogButtonBox::Save)->setEnabled(false); return; }
-        if (f == Jpeg || f == Pdf || color->currentIndex() == 1) {
+        if (f == Jpeg || f == Pdf || f == Mov || cmyk) {
             QImage flat(shown.size(), QImage::Format_RGB32);
             flat.fill(matte);
             {
@@ -875,14 +1053,14 @@ void MainWindow::exportAsDialog(bool jpegDefault)
             }
             shown = flat;
         }
-        if (color->currentIndex() == 1 && !available.isEmpty())
-            shown = CMYK::proof(shown, available[profiles->currentIndex()]);
+        if (profile)
+            shown = CMYK::proof(shown, *profile);
         if (f == Webp) {
             const auto encoded = ImageExporter::webp(shown, quality->value() / 100.0);
             if (encoded) shown = encoded->preview;
             if (encoded && size == requested) fileSize = QLocale().formattedDataSize(encoded->data.size());
         }
-        if (f == Jpeg && color->currentIndex() == 0) {
+        if (f == Jpeg && !cmyk) {
             const auto encoded = ImageExporter::jpeg(shown, quality->value(), matte, document_->resolution);
             if (encoded)
                 shown = encoded->preview;
@@ -892,30 +1070,34 @@ void MainWindow::exportAsDialog(bool jpegDefault)
         }
         if (f == Gif && !gifTransparent->isChecked()) {
             QImage flat(shown.size(), QImage::Format_RGB32);
-            flat.fill(Qt::white);
+            flat.fill(gifMatte);
             { QPainter p(&flat); p.drawImage(0, 0, shown); }
             shown = flat;
         }
-        summary->setText(f == Psd ? tr("Layers, folders and masks kept · sRGB")
-                         : f == Pack ? tr("Each channel from a layer, read as grayscale · PNG")
-                         : f == Gif ? tr("Up to 256 colors · sRGB")
-                         : f == Exr ? tr("Brighter than white kept · Transparency kept")
-                         : color->currentIndex() == 1 ? tr("CMYK – %1").arg(profiles->currentText())
-                         : f == Webp ? tr("Transparency kept · sRGB") + (quality->value() >= 100 ? tr(" · Lossless") : QString())
-                             + (fileSize.isEmpty() ? QString() : QStringLiteral("    ") + fileSize)
-                         : f == Png || f == Tiff ? tr("Transparency kept · sRGB") : tr("sRGB")
-                         + (fileSize.isEmpty() ? QString() : QStringLiteral("    ") + fileSize));
+        described = f == Psd ? tr("Layers, folders and masks kept · sRGB")
+            : f == Pack ? tr("Each channel from a layer, read as grayscale · PNG")
+            : f == Gif ? tr("Up to 256 colors · sRGB")
+            : f == Mov ? tr("Plays the longest movie layer, with its sound")
+            : f == Exr ? tr("Brighter than white kept · Transparency kept")
+            : cmyk ? tr("CMYK – %1").arg(profile ? profile->name : tr("No profile"))
+            : f == Webp ? tr("Transparency kept · sRGB") + (quality->value() >= 100 ? tr(" · Lossless") : QString())
+            : f == Png || f == Tiff ? tr("Transparency kept · sRGB") : tr("sRGB");
+        if (f == Mov) {
+            summary->setText(described + QStringLiteral("    ") + tr("About %1").arg(QLocale().formattedDataSize(qint64(double(movieSize) * MovieExporter::share(MovieQuality(movieQuality->currentIndex()))))));
+            summary->setToolTip(tr("An estimate: plain footage takes less, busy footage can take more"));
+        } else {
+            summary->setText(fileSize.isEmpty() ? described : described + QStringLiteral("    ") + fileSize);
+            summary->setToolTip({});
+        }
+        if (valid && f != Gif && f != Mov && fileSize.isEmpty()) { stillWanted = stillRequest(); startStill(); showStill(); }
         scene->clear();
         auto *item = scene->addPixmap(QPixmap::fromImage(DeepImage::dithered(shown)));
         shownItem = item;
         item->setScale(double(requested.width()) / shown.width());
         scene->setSceneRect(QRectF(QPointF(), QSizeF(requested)));
-        if (fitPreview)
-            preview->fitInView(scene->sceneRect(), Qt::KeepAspectRatio);
+        if (fitPreview) zoomTo(std::nullopt); else showZoom();
         // GIF: the still above shows until the file's own frames are ready, which then play.
         if (f == Gif && valid && size == requested) encodeGif(requested);
-        matteButton->setEnabled(f == Jpeg || f == Pdf || color->currentIndex() == 1);
-        setRow(matteButton, f == Jpeg || f == Pdf || color->currentIndex() == 1);
     };
     connect(scale, &QComboBox::activated, &dialog, [&] {
         const double factor = scale->currentData().toInt() / 100.0;
@@ -929,24 +1111,28 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     connect(sixteenBit, &QCheckBox::toggled, timer, qOverload<>(&QTimer::start));
     connect(timer, &QTimer::timeout, &dialog, refresh);
     connect(matteButton, &QPushButton::clicked, &dialog, [&] {
-        const QColor color = ColorPickerDialog::getColor(matte, &dialog, tr("Export Background Color"));
+        QColor &background = kind() == Gif ? gifMatte : matte;
+        const QColor color = ColorPickerDialog::getColor(background, &dialog, tr("Export Background"));
         if (color.isValid()) {
-            matte = color;
+            background = color;
             timer->start();
         }
     });
     for (auto *spin : {width, height, quality})
         connect(spin, qOverload<int>(&QSpinBox::valueChanged), timer, qOverload<>(&QTimer::start));
-    for (auto *combo : {format, color, profiles})
+    for (auto *combo : {format, color, profiles, movieQuality})
         connect(combo, &QComboBox::currentIndexChanged, timer, qOverload<>(&QTimer::start));
     refresh();
     const int accepted = dialog.exec();
     preview->resized = {};
+    preview->doubleClicked = {};
     gifTimer->stop();
-    const bool gifCurrent = gifReady && *gifReady == GifRequest{QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked()};
+    const bool gifCurrent = gifReady && *gifReady == gifRequest(QSize(width->value(), height->value()));
     const QByteArray encodedGif = gifCurrent ? gifResult.data : QByteArray();
     stopGifEncoding();
     gifFuture.waitForFinished();
+    movieJob.disconnect(&dialog);
+    movieJob.waitForFinished();
     if (accepted != QDialog::Accepted)
         return;
     timer->stop();
@@ -955,83 +1141,29 @@ void MainWindow::exportAsDialog(bool jpegDefault)
     if (kind() == Jpeg || kind() == Webp)
         QSettings().setValue(QStringLiteral("jpegExportQuality"), quality->value());
     const QStringList extensions{QStringLiteral("png"), QStringLiteral("jpg"), QStringLiteral("pdf"),
-                                 QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("png"), QStringLiteral("psd"), QStringLiteral("webp")};
+                                 QStringLiteral("exr"), QStringLiteral("tiff"), QStringLiteral("gif"), QStringLiteral("png"), QStringLiteral("psd"), QStringLiteral("webp"), QStringLiteral("mov")};
     const QString ext = extensions[kind()];
-    // Named after the project or the image it began as and, for an image, in its folder (mac exportName).
-    const QString folder = ImageExporter::exportFolder(document_->projectPath, session_.sourceImagePath);
-    const QString suggested = ImageExporter::exportName(document_->projectPath, session_.sourceImagePath, ext);
-    QString path = QFileDialog::getSaveFileName(this, tr("Export As"), folder.isEmpty() ? suggested : QDir(folder).filePath(suggested),
-                                                tr("%1 files (*.%2)").arg(ext.toUpper(), ext));
+    const QString path = askPath(ext, this);
     if (path.isEmpty())
         return;
-    if (QFileInfo(path).suffix().isEmpty())
-        path += QLatin1Char('.') + ext;
-    if (kind() == Psd) {
-        QString error;
-        const QByteArray bytes = PSDWriter::write(*document_, &error);
-        if (bytes.isEmpty() || !ImageExporter::writeAtomically(bytes, path, &error))
-            QMessageBox::warning(this, tr("Could Not Export PSD"), error.isEmpty() ? tr("Could not write the Photoshop file.") : error);
-        return;
-    }
-    if (kind() == Pack) {
-        const auto bytes = ChannelPack::png(pack(QSize(width->value(), height->value())), document_->resolution);
-        QString error;
-        if (bytes.isEmpty() || !ImageExporter::writeAtomically(bytes, path, &error)) QMessageBox::warning(this, tr("Could Not Export Channel Pack"), error.isEmpty() ? tr("Could not render channel pack.") : error);
-        return;
-    }
     if (kind() == Gif) {
         QString error;
         // The file previewed is the one written; encoded again only if the preview hadn't finished.
         if (!encodedGif.isEmpty() ? !ImageExporter::writeAtomically(encodedGif, path, &error)
-                                  : !GifIO::write(*document_, path, QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked(), &error))
+                                  : !GifIO::write(*document_, path, QSize(width->value(), height->value()), gifLoop->isChecked(), gifTransparent->isChecked(), &error, gifMatte))
             QMessageBox::warning(this, tr("Could Not Export GIF"), error);
         return;
     }
-    QImage image =
-        source().scaled(width->value(), height->value(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-    const std::optional<CMYKProfile> profile =
-        color->currentIndex() == 1 && !available.isEmpty()
-            ? std::optional<CMYKProfile>(available[profiles->currentIndex()])
-            : std::nullopt;
-    if (kind() == Jpeg || kind() == Pdf || profile) {
-        QImage flat(image.size(), QImage::Format_RGB32);
-        flat.fill(matte);
-        {
-            QPainter p(&flat);
-            p.drawImage(0, 0, image);
-        }
-        image = flat;
+    const StillRequest wanted = stillRequest();
+    StillFile file;
+    if (stillReady && *stillReady == wanted) file = still;
+    else {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        file = stillRunning && *stillRunning == wanted ? stillWatcher.result() : encodeStill(*document_, source(), wanted);
+        QApplication::restoreOverrideCursor();
     }
-    QString error;
-    std::optional<QByteArray> bytes;
-    switch (kind()) {
-    case Png:
-        bytes = ImageExporter::png(image, document_->resolution, &error);
-        break;
-    case Jpeg:
-        if (profile)
-            bytes = PrintExporter::jpeg(image, document_->resolution, quality->value(), *profile, &error);
-        else {
-            const auto jpeg =
-                ImageExporter::jpeg(image, quality->value(), matte, document_->resolution, &error);
-            if (jpeg)
-                bytes = jpeg->data;
-        }
-        break;
-    case Pdf:
-        bytes = PrintExporter::pdf(image, document_->resolution, profile, &error);
-        break;
-    case Exr:
-        bytes = HdrImage::encode(image, &error);
-        break;
-    case Webp:
-        if (const auto encoded = ImageExporter::webp(image, quality->value() / 100.0, &error)) bytes = encoded->data;
-        break;
-    case Tiff:
-        bytes = PrintExporter::tiff(image, document_->resolution, profile, &error);
-        break;
-    }
-    if (!bytes || !ImageExporter::writeAtomically(*bytes, path, &error))
+    QString error = file.error;
+    if (file.data.isEmpty() || !ImageExporter::writeAtomically(file.data, path, &error))
         QMessageBox::warning(this, tr("Export Failed"), error);
 }
 } // namespace compositor

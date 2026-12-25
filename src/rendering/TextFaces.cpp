@@ -149,8 +149,20 @@ QFont textFontForFace(const QString &faceName, double pixelSize)
     font.setWeight(static_cast<QFont::Weight>(face.weight));
     font.setItalic(face.italic);
     if (!face.styleName.isEmpty()) font.setStyleName(face.styleName);
+    font.setHintingPreference(QFont::PreferNoHinting);
     font.setPixelSize(std::max(1, int(std::lround(pixelSize))));
     return font;
+}
+
+void setTextTracking(QFont &font, double tracking)
+{
+    font.setKerning(tracking != 0.0);
+    font.setLetterSpacing(QFont::AbsoluteSpacing, tracking);
+#if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+    // Qt drops ligatures from spaced-out text unless they are asked for.
+    if (tracking != 0.0) { font.setFeature("liga", 1); font.setFeature("clig", 1); }
+    else { font.unsetFeature("liga"); font.unsetFeature("clig"); }
+#endif
 }
 
 QString composeTextFace(const QString &faceName, bool bold, bool italic)

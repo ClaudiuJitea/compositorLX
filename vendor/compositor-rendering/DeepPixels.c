@@ -63,6 +63,7 @@ void deep_split(const uint16_t *deep, size_t deepStride, uint8_t *out, size_t st
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint16_t *in = (const uint16_t *)((const uint8_t *)deep + y * deepStride);
             uint8_t *o = out + y * stride;
@@ -90,6 +91,7 @@ void deep_merge(const uint16_t *deep, size_t deepStride, const uint8_t *lowResul
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint16_t *in = (const uint16_t *)((const uint8_t *)deep + y * deepStride);
             const uint8_t *lo = lowResult + y * stride;
@@ -138,6 +140,7 @@ void deep_take_painted(uint16_t *deep, size_t deepStride, const uint8_t *painted
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *d = (uint16_t *)((uint8_t *)deep + y * deepStride);
             const uint8_t *p = painted + y * stride, *b = base + y * stride;
@@ -158,6 +161,7 @@ void deep_extract_alpha(uint16_t *rgba, size_t stride, uint16_t *alpha, size_t w
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)rgba + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {
@@ -182,6 +186,7 @@ void deep_restore_alpha(uint16_t *rgba, size_t stride, const uint16_t *alpha, si
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)rgba + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {
@@ -205,6 +210,7 @@ void deep_cube_apply(uint16_t *pixels, size_t stride, size_t width, size_t heigh
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)pixels + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {
@@ -297,6 +303,7 @@ void deep_hdr_normalize(const uint16_t *hdr, size_t hdrStride, uint16_t *out, si
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint16_t *in = (const uint16_t *)((const uint8_t *)hdr + y * hdrStride);
             uint16_t *o = (uint16_t *)((uint8_t *)out + y * outStride);
@@ -326,6 +333,7 @@ void deep_hdr_restore(const uint16_t *normal, size_t normalStride, const float *
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint16_t *in = (const uint16_t *)((const uint8_t *)normal + y * normalStride);
             uint16_t *o = (uint16_t *)((uint8_t *)hdr + y * hdrStride);
@@ -361,6 +369,7 @@ void deep_hdr_exposure(uint16_t *hdr, size_t stride, size_t width, size_t height
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)hdr + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {
@@ -385,6 +394,7 @@ void deep_take_painted_hdr(uint16_t *hdr, size_t hdrStride, const uint8_t *paint
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *d = (uint16_t *)((uint8_t *)hdr + y * hdrStride);
             const uint8_t *p = painted + y * stride, *b = base + y * stride;
@@ -405,6 +415,7 @@ void deep_extract_alpha_hdr(uint16_t *rgba, size_t stride, float *alpha, size_t 
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)rgba + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {
@@ -426,6 +437,7 @@ void deep_restore_alpha_hdr(uint16_t *rgba, size_t stride, const float *alpha, s
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint16_t *p = (uint16_t *)((uint8_t *)rgba + y * stride);
             for (size_t x = 0; x < width; ++x, p += 4) {

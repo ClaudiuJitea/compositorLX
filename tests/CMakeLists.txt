@@ -240,9 +240,22 @@ target_link_libraries(upstream193_tests PRIVATE compositor_ui Qt6::Test PkgConfi
 target_compile_definitions(upstream193_tests PRIVATE FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME upstream193_tests COMMAND upstream193_tests -platform offscreen -nocrashhandler)
 
+# macOS Compositor 2.0 - 2.2.1: rendering and session, the windows, and movie export, apart so they run side by side.
+foreach(part "upstream221_tests TestUpstream221.cpp" "upstream221_ui_tests TestUpstream221Ui.cpp" "movie_export_tests TestMovieExport.cpp" "filter_preview_tests TestFilterPreviews.cpp")
+    separate_arguments(part)
+    list(GET part 0 name)
+    list(GET part 1 source)
+    add_executable(${name} ${source})
+    target_include_directories(${name} PRIVATE ../src ../vendor/compositor-rendering)
+    target_link_libraries(${name} PRIVATE compositor_ui Qt6::Test)
+    target_compile_definitions(${name} PRIVATE FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    add_test(NAME ${name} COMMAND ${name} -platform offscreen -nocrashhandler)
+endforeach()
+
 # MCP control (mac 1.9.3 CompositorMCP, EditorAutomation, MCPConnect).
 add_executable(mcp_tests TestMcp.cpp)
 target_link_libraries(mcp_tests PRIVATE compositor_ui Qt6::Test)
+target_compile_definitions(mcp_tests PRIVATE FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 add_test(NAME mcp_tests COMMAND mcp_tests -platform offscreen -nocrashhandler)
 
 # What a full audit against macOS Compositor 1.9.3 found missing (Export As GIF playback, update checks, placing filter

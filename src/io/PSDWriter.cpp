@@ -1,4 +1,5 @@
 #include "io/PSDWriter.h"
+#include "core/ParallelWork.h"
 #include "rendering/DeepImage.h"
 #include "rendering/LayerRenderer.h"
 #include <QColorSpace>
@@ -189,6 +190,7 @@ QVector<Record> layerRecords(const Document &document, bool deep)
     QHash<QUuid, QVector<const Layer *>> children;
     for (const Layer &layer : document.layers) children[layer.parentId.value_or(QUuid())].push_back(&layer);
     QVector<Record> records;
+    QVector<QPair<int, const Layer *>> drawn;
     // Photoshop's order is bottom to top; a group is its divider, its contents, then the group itself.
     std::function<void(const QUuid &, int)> visit = [&](const QUuid &parent, int depth) {
         if (depth > 64) return;
@@ -202,11 +204,17 @@ QVector<Record> layerRecords(const Document &document, bool deep)
                 addFolderMask(document, *layer, group, deep);
                 records.push_back(group);
             } else if (layer->adjustment.isEmpty()) {
-                records.push_back(layerRecord(document, *layer, deep));
+                // Its place, filled in below.
+                drawn.push_back({int(records.size()), layer});
+                records.push_back(Record{});
             }
         }
     };
     visit(QUuid(), 0);
+    // Several layers at once (mac PSDWriter.layerRecords); each layer's surface is no larger than the canvas.
+    auto made = ParallelWork::map(drawn, qint64(document.canvasSize.width()) * document.canvasSize.height() * (deep ? 2 : 1),
+                                  [&](const QPair<int, const Layer *> &place) { return layerRecord(document, *place.second, deep); });
+    for (int i = 0; i < drawn.size(); ++i) records[drawn[i].first] = std::move(made[size_t(i)]);
     return records;
 }
 

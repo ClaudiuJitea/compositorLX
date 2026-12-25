@@ -3,12 +3,19 @@
 #include <QSet>
 
 #include <algorithm>
+#include <unistd.h>
 
 namespace compositor {
 
 DocumentHistory::DocumentHistory(int entryLimit, qsizetype retainedByteLimit)
     : entryLimit_(std::max(0, entryLimit)), retainedByteLimit_(std::max<qsizetype>(0, retainedByteLimit))
 {
+}
+
+qsizetype DocumentHistory::defaultByteLimit()
+{
+    static const qsizetype limit = std::max<qsizetype>(512 * 1024 * 1024, qsizetype(sysconf(_SC_PHYS_PAGES)) * sysconf(_SC_PAGESIZE) / 8);
+    return limit;
 }
 
 bool DocumentHistory::canUndo() const { return depth_ == 0 && !past_.isEmpty(); }

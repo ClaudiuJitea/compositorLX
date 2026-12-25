@@ -71,6 +71,23 @@ NumericScrubFilter *attachScrubToLabel(QLabel *label, QSlider *slider, double se
 
 void attachColorDialogScrubbing(QColorDialog *picker);
 
+// A number that shows a fraction only when it has one: 48, 13.5 (the Mac's `.number` fields).
+class PlainNumberBox : public QDoubleSpinBox {
+public:
+    using QDoubleSpinBox::QDoubleSpinBox;
+    QString textFromValue(double value) const override
+    {
+        QLocale plain = locale();
+        plain.setNumberOptions(plain.numberOptions() | QLocale::OmitGroupSeparator);
+        QString text = plain.toString(value, 'f', decimals());
+        const QString point = plain.decimalPoint();
+        if (!text.contains(point)) return text;
+        while (text.endsWith(plain.zeroDigit())) text.chop(plain.zeroDigit().size());
+        if (text.endsWith(point)) text.chop(point.size());
+        return text;
+    }
+};
+
 class ScrubLabel : public QLabel {
     Q_OBJECT
     Q_PROPERTY(bool isDragging READ isDragging NOTIFY dragStatusChanged)

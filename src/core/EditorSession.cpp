@@ -1676,7 +1676,7 @@ bool EditorSession::addNoiseToActiveLayer(float amount, bool gaussian, bool mono
     beginEdit(QStringLiteral("Add Noise"));
     document_->layers[index].image = result;
     rasterizeLayer(document_->layers[index]);
-    pendingFilter_=[=](EditorSession &s){return s.addNoiseToActiveLayer(amount,gaussian,monochromatic,seed);}; endEdit(); return true;
+    pendingFilter_=[=](EditorSession &s){return s.addNoiseToActiveLayer(amount,gaussian,monochromatic,QRandomGenerator::global()->generate());}; endEdit(); return true;
 }
 
 bool EditorSession::distortActiveLayer(double amount)
@@ -1756,12 +1756,23 @@ bool EditorSession::applyGrain(double amount, double size, double roughness, qui
 bool EditorSession::applyGaussianBlur(double radius, bool preserveTransparency)
 {
     const Layer *layer = activeLayer(); if (!layer || layer->group || layer->image.isNull() || radius < .1 || radius > 250) return false;
+    const double sigma = radius * filterScale_;
     if (preserveTransparency) {
-        QImage opaque=layer->image.convertToFormat(QImage::Format_RGBA32FPx4_Premultiplied);
-        const QImage base=layer->image.convertToFormat(QImage::Format_RGBA64_Premultiplied);
-        for(int y=0;y<opaque.height();++y) {auto *p=reinterpret_cast<float *>(opaque.scanLine(y));for(int x=0;x<opaque.width();++x){const float a=p[x*4+3];if(a>0)for(int c=0;c<3;++c)p[x*4+c]/=a;p[x*4+3]=1;}}
-        QImage blurred=DeepImage::gaussianBlur(opaque,radius).convertToFormat(opaque.format());
-        for(int y=0;y<blurred.height();++y){auto *p=reinterpret_cast<float *>(blurred.scanLine(y));const auto *b=reinterpret_cast<const QRgba64 *>(base.constScanLine(y));for(int x=0;x<blurred.width();++x){const float alpha=b[x].alpha()/65535.0f;for(int c=0;c<3;++c)p[x*4+c]*=alpha;p[x*4+3]=alpha;}}
+        // Each color from the layer's own pixels: dividing by the blurred alpha takes out the pull of the clear ones around
+        // them, which would otherwise darken and thin the colors near the outline. Then the original alpha, so it doesn't move.
+        const int pad=int(std::ceil(sigma*3))+2;
+        const QImage base=DeepImage::floating(layer->image);
+        QImage room(base.width()+2*pad,base.height()+2*pad,base.format());
+        if(room.isNull())return false;
+        room.fill(Qt::transparent);
+        for(int y=0;y<base.height();++y)std::copy_n(base.constScanLine(y),qsizetype(base.width())*16,room.scanLine(y+pad)+qsizetype(pad)*16);
+        const QImage soft=DeepImage::floating(DeepImage::gaussianBlur(room,sigma));
+        QImage blurred=base;
+        for(int y=0;y<blurred.height();++y){
+            auto *p=reinterpret_cast<float *>(blurred.scanLine(y));const auto *b=reinterpret_cast<const float *>(soft.constScanLine(y+pad))+pad*4;
+            for(int x=0;x<blurred.width();++x)for(int c=0;c<3;++c)p[x*4+c]=b[x*4+3]>1e-6f?b[x*4+c]/b[x*4+3]*p[x*4+3]:p[x*4+c];
+        }
+        if(layer->image.depth()<=32)blurred=blurred.convertToFormat(QImage::Format_RGBA64_Premultiplied);
         const int index=indexOf(layer->id);
         const QImage result=clippedPixels(layer->image,blurred.convertToFormat(layer->image.format()),*layer,document_->selection);
         if(result==layer->image)return false;
@@ -1769,8 +1780,8 @@ bool EditorSession::applyGaussianBlur(double radius, bool preserveTransparency)
         pendingFilter_=[=](EditorSession &s){return s.applyGaussianBlur(radius,true);};endEdit();return true;
     }
     beginEdit(QStringLiteral("Gaussian Blur"));
-    const bool changed=applySpreadingFilter(QStringLiteral("Gaussian Blur"), std::ceil(radius * 3 + 2),
-                                [radius](const QImage &image) { return RasterOperations::gaussianBlur(image, radius); });
+    const bool changed=applySpreadingFilter(QStringLiteral("Gaussian Blur"), std::ceil(sigma * 3 + 2),
+                                [sigma](const QImage &image) { return RasterOperations::gaussianBlur(image, sigma); });
     if(changed) pendingFilter_=[=](EditorSession &s){return s.applyGaussianBlur(radius,false);};
     endEdit();return changed;
 }
@@ -1778,9 +1789,12 @@ bool EditorSession::applyGaussianBlur(double radius, bool preserveTransparency)
 bool EditorSession::applyMotionBlur(double angleDegrees, double distance)
 {
     const Layer *layer = activeLayer(); if (!layer || layer->group || layer->image.isNull() || angleDegrees < -90 || angleDegrees > 90 || distance < 1 || distance > 2000) return false;
+    const double streak = distance * filterScale_;
+    const int room = int(std::ceil(streak / 2 + 2));
+    const QPoint corner = layer->transform.origin.toPoint() - QPoint(room, room);   // of the padded picture, so the streaks step as a layer's do
     beginEdit(QStringLiteral("Motion Blur"));
-    const bool changed=applySpreadingFilter(QStringLiteral("Motion Blur"), std::ceil(distance / 2 + 2),
-                                [angleDegrees, distance](const QImage &image) { return RasterOperations::motionBlur(image, angleDegrees, distance); });
+    const bool changed=applySpreadingFilter(QStringLiteral("Motion Blur"), room,
+                                [angleDegrees, streak, corner](const QImage &image) { return RasterOperations::motionBlur(image, angleDegrees, streak, false, corner); });
     if(changed)pendingFilter_=[=](EditorSession &s){return s.applyMotionBlur(angleDegrees,distance);};
     endEdit();return changed;
 }
@@ -1978,12 +1992,16 @@ bool EditorSession::applyRgbSplit(const RgbSplitSettings &settings)
 {
     const Layer *layer = activeLayer();
     if (!layer || layer->image.isNull() || !canPaint() || maskSelected_) return false;
-    const double margin = std::ceil(settings.distance + settings.blur + 2);
     auto local = settings;
+    local.distance *= filterScale_;
+    local.blur *= filterScale_;
+    // Radial reaches farther than its distance past `reach` from the center (mac FilterEdit.blurMargin).
+    const double margin = std::ceil((local.distance + local.blur) * (settings.radial ? 2 : 1) + 2);
     bool ok = false;
     const auto map = LayerRenderer::pixelToDocument(layer->transform, layer->image.size()).inverted(&ok);
     if (!ok) return false;
     local.center = map.map(settings.center) + QPointF(margin, margin);
+    local.reach = settings.reach * std::hypot(map.m11(), map.m12());
     beginEdit(QStringLiteral("RGB Split"));
     const bool changed = applySpreadingFilter(QStringLiteral("RGB Split"), margin,
         [local](const QImage &image) { return local.apply(image); });
@@ -2016,7 +2034,7 @@ bool EditorSession::applySharpen(const SharpenSettings &settings)
     const Layer *layer = activeLayer();
     if (!layer || layer->group || layer->image.isNull() || maskSelected_ || s.isIdentity()) return false;
     const int index = indexOf(layer->id);
-    const QImage result = clippedPixels(layer->image, FilterLayers::sharpen(layer->image, s), *layer, document_->selection);
+    const QImage result = clippedPixels(layer->image, FilterLayers::sharpen(layer->image, s, filterScale_), *layer, document_->selection);
     if (result.isNull() || result == layer->image) return false;
     beginEdit(QStringLiteral("Sharpen"));
     document_->layers[index].image = result;
@@ -2033,7 +2051,7 @@ bool EditorSession::applyReduceNoise(const ReduceNoiseSettings &settings)
     const Layer *layer = activeLayer();
     if (!layer || layer->group || layer->image.isNull() || maskSelected_ || s.isIdentity()) return false;
     const int index = indexOf(layer->id);
-    const QImage result = clippedPixels(layer->image, FilterLayers::reduceNoise(layer->image, s), *layer, document_->selection);
+    const QImage result = clippedPixels(layer->image, FilterLayers::reduceNoise(layer->image, s, filterScale_), *layer, document_->selection);
     if (result.isNull() || result == layer->image) return false;
     beginEdit(QStringLiteral("Reduce Noise"));
     document_->layers[index].image = result;
@@ -2151,8 +2169,9 @@ bool EditorSession::applyProgressiveBlur(const ProgressiveBlurSettings &settings
     bool ok=false;
     const QTransform mapping=LayerRenderer::pixelToDocument(layer->transform,layer->image.size()).inverted(&ok);
     if(!ok)return false;
-    const double margin=std::ceil(std::max(std::clamp(settings.from,0.0,250.0),std::clamp(settings.to,0.0,250.0))*3+2);
     auto local=settings;
+    local.from=std::clamp(settings.from,0.0,250.0)*filterScale_;local.to=std::clamp(settings.to,0.0,250.0)*filterScale_;
+    const double margin=std::ceil(std::max(local.from,local.to)*3+2);
     local.start=mapping.map(settings.start)+QPointF(margin,margin);
     local.end=mapping.map(settings.end)+QPointF(margin,margin);
     beginEdit(QStringLiteral("Progressive Blur"));
@@ -2174,15 +2193,55 @@ bool EditorSession::applyDither(const DitherSettings &settings)
     beginEdit(QStringLiteral("Dither")); document_->layers[index].image = result; rasterizeLayer(document_->layers[index]); pendingFilter_=[=](EditorSession &s){return s.applyDither(settings);}; endEdit(); return true;
 }
 
-bool EditorSession::applyBloomGlow(double amount, double radius)
+bool EditorSession::applyBloomGlow(double amount, double radius, double threshold)
 {
     const Layer *layer = activeLayer();
     if (!layer || layer->group || layer->image.isNull() || amount <= 0 || radius <= 0) return false;
+    const double spread = radius * filterScale_;
     beginEdit(QStringLiteral("Bloom / Glow"));
-    const bool changed=applySpreadingFilter(QStringLiteral("Bloom / Glow"), std::ceil(radius * 3.0 + 2.0),
-                                [amount, radius](const QImage &image) { return RasterOperations::bloomGlow(image, amount, radius); });
-    if(changed)pendingFilter_=[=](EditorSession &s){return s.applyBloomGlow(amount,radius);};
+    const bool changed=applySpreadingFilter(QStringLiteral("Bloom / Glow"), std::ceil(spread * 3.0 + 2.0),
+                                [amount, spread, threshold](const QImage &image) { return RasterOperations::bloomGlow(image, amount, spread, threshold); });
+    if(changed)pendingFilter_=[=](EditorSession &s){return s.applyBloomGlow(amount,radius,threshold);};
     endEdit();return changed;
+}
+
+bool EditorSession::applyPixelate(double size)
+{
+    const Layer *layer = activeLayer();
+    if (!layer || layer->group || layer->image.isNull() || maskSelected_ || !std::isfinite(size)) return false;
+    size = std::clamp(size, Pixelate::minimumSize, Pixelate::maximumSize);
+    const int index = indexOf(layer->id);
+    // The canvas's grid in this image's pixels: its corner, and a canvas pixel's width here.
+    bool ok = false;
+    const QTransform toPixels = LayerRenderer::pixelToDocument(layer->transform, layer->image.size()).inverted(&ok);
+    if (!ok) return false;
+    const QImage blocks = Pixelate::apply(layer->image, size * std::hypot(toPixels.m11(), toPixels.m12()), toPixels.map(QPointF()));
+    const QImage result = clippedPixels(layer->image, blocks, *layer, document_->selection);
+    if (result.isNull() || result == layer->image) return false;
+    beginEdit(QStringLiteral("Pixelate"));
+    document_->layers[index].image = result;
+    rasterizeLayer(document_->layers[index]);
+    pendingFilter_ = [size](EditorSession &s) { return s.applyPixelate(size); };
+    endEdit();
+    return true;
+}
+
+bool EditorSession::applyRetroPrint(const RetroPrintSettings &settings, quint32 seed)
+{
+    // With everything at 0, OK closes as Cancel does and leaves no undo step (mac FilterEdit).
+    const RetroPrintSettings value = settings.normalized();
+    const Layer *layer = activeLayer();
+    if (!layer || layer->group || layer->image.isNull() || maskSelected_ || value.isIdentity()) return false;
+    const int index = indexOf(layer->id);
+    const QImage result = clippedPixels(layer->image, value.apply(layer->image, seed), *layer, document_->selection);
+    if (result.isNull() || result == layer->image) return false;
+    beginEdit(QStringLiteral("Retro Print"));
+    document_->layers[index].image = result;
+    rasterizeLayer(document_->layers[index]);
+    // Run again, it is a print of its own.
+    pendingFilter_ = [value](EditorSession &s) { return s.applyRetroPrint(value, QRandomGenerator::global()->generate()); };
+    endEdit();
+    return true;
 }
 
 bool EditorSession::applySpreadingFilter(const QString &historyName, double margin, const std::function<QImage(const QImage &)> &filter)
@@ -2209,25 +2268,44 @@ bool EditorSession::applySpreadingFilter(const QString &historyName, double marg
         p.drawImage(QPoint(int(margin), int(margin)), layer->image);
     }
 
-    // At the canvas boundary, blur continues the edge color instead of mixing in transparent padding.
-    if((historyName==QStringLiteral("Gaussian Blur")||historyName==QStringLiteral("Motion Blur")||historyName==QStringLiteral("Progressive Blur"))&&layer->transform.rotation==0&&!layer->transform.flipX&&!layer->transform.flipY){
-        const auto &t=layer->transform;const bool left=std::abs(t.origin.x())<.01,top=std::abs(t.origin.y())<.01;
-        const bool right=std::abs(t.origin.x()+t.size.width()-document_->canvasSize.width())<.01,bottom=std::abs(t.origin.y()+t.size.height()-document_->canvasSize.height())<.01;
-        const QImage source=DeepImage::canonical(layer->image);const int bytes=source.depth()/8,pad=int(margin);
-        for(int y=0;y<grownHeight;++y)for(int x=0;x<grownWidth;++x){int sx=x-pad,sy=y-pad;const bool outside=sx<0||sy<0||sx>=source.width()||sy>=source.height();if(!outside||(sx<0&&!left)||(sx>=source.width()&&!right)||(sy<0&&!top)||(sy>=source.height()&&!bottom))continue;sx=std::clamp(sx,0,source.width()-1);sy=std::clamp(sy,0,source.height()-1);std::copy_n(source.constScanLine(sy)+sx*bytes,bytes,grown.scanLine(y)+x*bytes);}
+    // Where the layer reaches the canvas's edge, a blur carries its edge pixels on past it rather than fading into clear ones
+    // that aren't there, and the layer doesn't grow on that side (mac FilterEdit.canvasSides). A turned layer's sides don't
+    // run along the canvas's, so it has none at its edge.
+    const int pad = int(margin);
+    const QTransform toDoc = LayerRenderer::pixelToDocument(layer->transform, layer->image.size());
+    bool left = false, top = false, right = false, bottom = false;
+    if ((historyName == QStringLiteral("Gaussian Blur") || historyName == QStringLiteral("Motion Blur") || historyName == QStringLiteral("Progressive Blur"))
+        && layer->transform.rotation == 0) {
+        const QRectF canvas = toDoc.inverted().mapRect(QRectF(QPointF(), QSizeF(document_->canvasSize)));
+        left = canvas.left() >= -.5; top = canvas.top() >= -.5;
+        right = canvas.right() <= bounds.width() + .5; bottom = canvas.bottom() <= bounds.height() + .5;
+        const QImage source = DeepImage::canonical(layer->image);
+        const int bytes = source.depth() / 8;
+        for (int y = 0; y < grownHeight; ++y) {
+            const int sy = y - pad;
+            if ((sy < 0 && !top) || (sy >= source.height() && !bottom)) continue;
+            const uchar *row = source.constScanLine(std::clamp(sy, 0, source.height() - 1));
+            uchar *out = grown.scanLine(y);
+            if (sy < 0 || sy >= source.height()) std::copy_n(row, qsizetype(source.width()) * bytes, out + qsizetype(pad) * bytes);
+            if (left) for (int x = 0; x < pad; ++x) std::copy_n(row, bytes, out + qsizetype(x) * bytes);
+            if (right) for (int x = pad + source.width(); x < grownWidth; ++x) std::copy_n(row + qsizetype(source.width() - 1) * bytes, bytes, out + qsizetype(x) * bytes);
+        }
     }
 
-    // 3. Compute grown transform placing the larger grid at identical document coordinates
+    // 3. Run the filter on the grown image, then leave out the room past the canvas's edge again.
+    QImage bloomed = filter(grown);
+    if (bloomed.isNull()) return false;
+    const QRect room(left ? pad : 0, top ? pad : 0, grownWidth - (left ? pad : 0) - (right ? pad : 0), grownHeight - (top ? pad : 0) - (bottom ? pad : 0));
+    if (room.size() != grown.size()) { bloomed = bloomed.copy(room); grown = grown.copy(room); }
+    const QRectF kept = QRectF(room).translated(-pad, -pad);   // in the layer's own pixels
+
+    // 4. Compute grown transform placing the larger grid at identical document coordinates
     LayerTransform grownTransform = layer->transform;
-    grownTransform.size = QSizeF(extent.width() * layer->transform.size.width() / bounds.width(),
-                                 extent.height() * layer->transform.size.height() / bounds.height());
-    const QTransform toDoc = LayerRenderer::pixelToDocument(layer->transform, layer->image.size());
-    const QPointF centerInDoc = toDoc.map(extent.center());
+    grownTransform.size = QSizeF(kept.width() * layer->transform.size.width() / bounds.width(),
+                                 kept.height() * layer->transform.size.height() / bounds.height());
+    const QPointF centerInDoc = toDoc.map(kept.center());
     grownTransform.origin = QPointF(centerInDoc.x() - grownTransform.size.width() / 2.0,
                                     centerInDoc.y() - grownTransform.size.height() / 2.0);
-
-    // 4. Run the filter on the grown image
-    const QImage bloomed = filter(grown);
 
     // 5. Apply selection clipping
     Layer grownLayer = *layer;
@@ -2292,7 +2370,7 @@ bool EditorSession::applyTonalContrast(double amount, double radius, double shad
 {
     const Layer *layer = activeLayer(); if (!layer || layer->group || layer->image.isNull() || amount <= 0) return false;
     const int index = indexOf(layer->id);
-    const QImage adjusted = RasterOperations::tonalContrast(layer->image, amount, radius, shadows, midtones, highlights);
+    const QImage adjusted = RasterOperations::tonalContrast(layer->image, amount, radius * filterScale_, shadows, midtones, highlights);
     const QImage result = clippedPixels(layer->image, adjusted, *layer, document_->selection);
     if (result == layer->image) return false;
     beginEdit(QStringLiteral("Tonal Contrast")); document_->layers[index].image = result; rasterizeLayer(document_->layers[index]); pendingFilter_=[=](EditorSession &s){return s.applyTonalContrast(amount,radius,shadows,midtones,highlights);}; endEdit(); return true;
@@ -2340,8 +2418,16 @@ bool EditorSession::commitFilterResult(const QUuid &id, const QImage &edited, co
     return true;
 }
 
-bool EditorSession::contentAwareFill()
+bool EditorSession::canContentAwareFill() const
 {
+    const Layer *layer = activeLayer();
+    return document_ && !maskSelected_ && document_->selection && SelectionOps::hasCoverage(*document_->selection) && layer && !layer->group
+        && !layer->image.isNull() && layer->adjustment.isEmpty() && selectedLayerIds_.size() <= 1 && LayerRenderer::effectivelyVisible(*document_, *layer);
+}
+
+bool EditorSession::contentAwareFill(quint32 seed, const QVector<QRectF> &exclusions, bool *noSource, QImage *grid)
+{
+    if (noSource) *noSource = false;
     const Layer *layer = activeLayer();
     if (!document_ || maskSelected_ || !document_->selection || !SelectionOps::hasCoverage(*document_->selection)
         || !layer || layer->group || layer->image.isNull()) return false;
@@ -2370,8 +2456,9 @@ bool EditorSession::contentAwareFill()
     }
     Layer target = *layer; target.transform = placed;
     const QImage coverage = selectionCoverageForLayer(target, image.size(), document_->selection);
-    const auto filled = RasterOperations::contentAwareFill(image, coverage);
-    if (!filled) return false;
+    if (grid) { *grid = image; return true; }
+    const auto filled = RasterOperations::contentAwareFill(image, coverage, seed, exclusions);
+    if (!filled) { if (noSource) *noSource = true; return false; }
     // Soft selection edges blend the fill with what was there, as every filter does.
     QImage result = clippedPixels(image, *filled, target, document_->selection);
     if (result == layer->image) return false;
@@ -4209,6 +4296,17 @@ bool EditorSession::crop(const QRect &documentRect)
     endEdit(); return true;
 }
 
+bool EditorSession::perspectiveCrop(const PerspectiveCrop::Corners &corners, QString *error)
+{
+    if (!document_) return false;
+    std::optional<Document> cropped = PerspectiveCrop::crop(*document_, corners, error);
+    if (!cropped) return false;
+    beginEdit(QStringLiteral("Perspective Crop"));
+    *document_ = std::move(*cropped);
+    endEdit();
+    return true;
+}
+
 bool EditorSession::trim(const TrimOptions &options)
 {
     if (!document_ || !options.trimsAny()) return false;
@@ -4450,6 +4548,52 @@ bool EditorSession::distortSelectedLayers(const std::array<QPointF, 4> &corners,
     endEdit(); return true;
 }
 
+// One picture layer: not a folder, a mask, several layers, or something that plays (mac EditorSession.canStartWarp).
+bool EditorSession::canWarpLayer() const
+{
+    const Layer *layer = activeLayer();
+    return document_ && layer && !maskSelected_ && selectedTransformLayerIds().size() <= 1 && !layer->group && !layer->image.isNull()
+        && !layer->gif && !layer->movie;
+}
+
+bool EditorSession::warpLayerInto(Layer &layer, const WarpMesh &mesh, int limit) const
+{
+    const auto warped = mesh.warp(layer.image, layer.transform, false, limit);
+    if (!warped) return false;
+    // A linked mask warps with the picture: one placed on its own is first brought to the layer's pixels.
+    QImage mask = layer.mask;
+    std::optional<LayerTransform> maskPlacement = layer.maskPlacement;
+    QRect crop = warped->image.rect();
+    if (limit <= 0) if (const QRect visible = alphaBounds(warped->image); !visible.isEmpty()) crop = visible;
+    if (!mask.isNull() && layer.maskLinked) {
+        const auto moved = mesh.warp(maskPlacement ? LayerRenderer::placedMask(layer, layer, layer.image.size()) : mask, layer.transform, true, limit);
+        if (!moved) return false;
+        mask = moved->image.size() == QSize(1, 1) || crop == moved->image.rect() ? moved->image : moved->image.copy(crop);
+        maskPlacement.reset();
+    } else if (!mask.isNull() && !maskPlacement) maskPlacement = layer.transform;
+    // A preview has fewer pixels than the layer will: its effects shrink with it.
+    if (limit > 0 && layer.effects) layer.effects = layer.effects->scaled(warped->image.width() / warped->transform.size.width());
+    layer.image = crop == warped->image.rect() ? warped->image : warped->image.copy(crop);
+    layer.transform = warped->transform;
+    if (crop != warped->image.rect()) { layer.transform.origin += crop.topLeft(); layer.transform.size = crop.size(); }
+    layer.mask = mask;
+    layer.maskPlacement = maskPlacement;
+    rasterizeLayer(layer);
+    return true;
+}
+
+bool EditorSession::warpActiveLayer(const WarpMesh &mesh)
+{
+    if (!canWarpLayer() || !mesh.changed()) return false;
+    Layer next = *activeLayer();
+    if (!warpLayerInto(next, mesh)) return false;
+    beginEdit(QStringLiteral("Warp Layer"));
+    history_.rename(QStringLiteral("Warp Layer"));   // inside a transform waiting for Apply, too
+    *activeLayer() = std::move(next);
+    endEdit();
+    return true;
+}
+
 // What a layer is warped from. Its pixels, except for text, which is drawn again with as many more pixels across as the
 // shape enlarges it most (up to 4x), so the letters stay sharp where they are stretched instead of being enlarged pixels.
 static QImage distortionSource(const Layer &layer, const std::array<QPointF, 4> &corners)
@@ -4581,14 +4725,20 @@ bool EditorSession::resizeImage(const QSize &size, double resolution, Sampling s
     const double sx = double(size.width()) / old.width(), sy = double(size.height()) / old.height();
     beginEdit(QStringLiteral("Image Size"));
     if (size != old) for (Layer &layer : document_->layers) {
-        if (layer.effects) {
-            const double scale = (sx+sy)/2;
-            auto &e = *layer.effects;
-            if (e.stroke) e.stroke->size = std::min(500.0,e.stroke->size*scale);
-            if (e.outerGlow) e.outerGlow->size = std::min(500.0,e.outerGlow->size*scale);
-            if (e.innerGlow) e.innerGlow->size = std::min(500.0,e.innerGlow->size*scale);
-            if (e.shadow) { e.shadow->distance=std::min(5000.0,e.shadow->distance*scale); e.shadow->blur=std::min(500.0,e.shadow->blur*scale); }
-            if (e.innerShadow) { e.innerShadow->distance=std::min(5000.0,e.innerShadow->distance*scale); e.innerShadow->blur=std::min(500.0,e.innerShadow->blur*scale); }
+        if (layer.effects) layer.effects = layer.effects->scaled(std::sqrt(sx * sy));
+        // A movie stays a movie: its frames keep the movie's own pixels, as every other frame it shows will have, and only
+        // the box they're drawn in is scaled (mac a6b56d1). Turned and then stretched more one way than the other it would
+        // shear, which no box can hold: that becomes a still of its frame. Under half a pixel off, it doesn't show.
+        if (layer.movie) {
+            if (std::fmod(layer.transform.rotation, 180) == 0 || std::abs(sx - sy) * std::max(layer.transform.size.width(), layer.transform.size.height()) < .5) {
+                const QPointF center = layer.transform.center();
+                layer.transform.size = QSizeF(layer.transform.size.width() * sx, layer.transform.size.height() * sy);
+                layer.transform.origin = QPointF(center.x() * sx - layer.transform.size.width() / 2, center.y() * sy - layer.transform.size.height() / 2);
+                layer.transform.sampling = sampling;
+                if (layer.maskPlacement) layer.maskPlacement = layer.maskPlacement->placing(layer.maskPlacement->unitToDocument() * QTransform::fromScale(sx, sy));
+                continue;
+            }
+            layer.movie.reset();
         }
         const auto corners = layerCorners(layer.transform);
         double left = corners[0].x() * sx, right = left, top = corners[0].y() * sy, bottom = top;
@@ -4698,11 +4848,10 @@ bool EditorSession::flipCanvas(bool horizontally)
 
 static QRect alphaBounds(const QImage &image)
 {
-    int left = image.width(), top = image.height(), right = -1, bottom = -1;
-    for (int y = 0; y < image.height(); ++y) for (int x = 0; x < image.width(); ++x) if (image.pixelColor(x, y).alphaF() > 0) {
-        left = std::min(left, x); top = std::min(top, y); right = std::max(right, x); bottom = std::max(bottom, y);
-    }
-    return right < left ? QRect() : QRect(QPoint(left, top), QPoint(right, bottom));
+    const QImage flat = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    size_t edges[4] = {};
+    brush_alpha_bounds(flat.constBits(), size_t(flat.width()), size_t(flat.height()), size_t(flat.bytesPerLine()), edges);
+    return edges[2] <= edges[0] || edges[3] <= edges[1] ? QRect() : QRect(int(edges[0]), int(edges[1]), int(edges[2] - edges[0]), int(edges[3] - edges[1]));
 }
 
 bool EditorSession::canMergeLayers() const

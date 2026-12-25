@@ -136,6 +136,7 @@ int dither_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, cons
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint8_t *row = rgba + y * stride;
             for (size_t x = 0; x < width; ++x) {
@@ -298,6 +299,7 @@ void dither_glow(uint8_t *rgba, const uint8_t *glow, size_t width, size_t height
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint8_t *row = rgba + y * stride;
             const uint8_t *light = glow + y * stride;
@@ -324,6 +326,111 @@ static inline float hash_noise(size_t x, size_t y, uint32_t draw) {
     return (float)(h >> 8) / (float)(1u << 24);
 }
 
+// Shift one plate along a row, reading ahead of the write so no second image is needed.
+// Where the shifted pixels are clear, use the original color under the plate.
+static void shift_plate(uint8_t *row, size_t width, int channel, float distance) {
+    size_t steps = (size_t)distance;
+    float fraction = distance - (float)steps;
+    for (size_t i = 0; i < width; ++i) {
+        size_t x = channel == 0 ? i : width - 1 - i;
+        uint8_t *px = row + 4 * x;
+        if (!px[3]) continue;
+        size_t near = i + steps < width ? i + steps : width - 1;
+        size_t far = near + 1 < width ? near + 1 : near;
+        const uint8_t *a = row + 4 * (channel == 0 ? near : width - 1 - near);
+        const uint8_t *b = row + 4 * (channel == 0 ? far : width - 1 - far);
+        float color = a[channel] + fraction * (b[channel] - a[channel]);
+        float alpha = a[3] + fraction * (b[3] - a[3]);
+        px[channel] = (uint8_t)lroundf((color * px[3] + px[channel] * (255 - alpha)) / 255);
+    }
+}
+
+// A continuous threshold across each cell. Round dots grow into each other in the
+// midtones, leaving round gaps in the highlights. Feather the contour by about a pixel.
+static inline float print_screen(float u, float v, float tone, float spacing) {
+    float x = fabsf(u - roundf(u)), y = fabsf(v - roundf(v));
+    float threshold = x * x * (3 - 2 * x) + y * y * (3 - 2 * y);
+    return clamp01(0.5f + (tone - threshold) * spacing * 0.65f);
+}
+
+// Small flecks of paper and occasional longer scratches with broken, tapered ends.
+static void print_wear(uint8_t *rgba, size_t width, size_t height, size_t stride, float distress, uint32_t seed) {
+    for (size_t y = 0; y < height; y += 16) {
+        for (size_t x = 0; x < width; x += 16) {
+            if (hash_noise(x, y, seed) >= distress) continue;
+            float cx = (float)x + 16 * hash_noise(x, y, seed + 1);
+            float cy = (float)y + 16 * hash_noise(x, y, seed + 2);
+            float angle = 6.2831853f * hash_noise(x, y, seed + 3);
+            float dx = cosf(angle), dy = sinf(angle);
+            float length = hash_noise(x, y, seed + 4);
+            int radius = 1 + (int)(18 * powf(length, 20));
+            for (int i = -radius; i <= radius; ++i) {
+                long sx = lroundf(cx + i * dx), sy = lroundf(cy + i * dy);
+                if ((size_t)sx >= width || (size_t)sy >= height) continue;
+                uint8_t *px = rgba + (size_t)sy * stride + (size_t)sx * 4;
+                float wear = distress * (1 - (float)abs(i) / (radius + 1)) * hash_noise(sx, sy, seed + 5);
+                for (int c = 0; c < 3; ++c) px[c] += (uint8_t)((px[3] - px[c]) * wear);
+            }
+        }
+    }
+}
+
+void retro_print_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, float spacing, float ink,
+                       float grain, float separation, float distress, uint32_t seed) {
+    // A 36° screen. Each plate carries its own dots with it when the registration shifts.
+    const float cosine = cosf(36 * M_PI / 180) / spacing, sine = sinf(36 * M_PI / 180) / spacing;
+    static const float black[3] = {0.075f, 0.021f, 0.036f}, paper[3] = {1.0f, 0.973f, 0.912f};
+    static const float shadowDots[3] = {0.30f, 0.115f, 0.14f};
+    {
+    const size_t band_rows_ = (height), band_count_ = band_rows_ < 64 ? 1 : 32, band_size_ = (band_rows_ + band_count_ - 1) / band_count_;
+    _Pragma("omp parallel for schedule(static)")
+    for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
+        size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
+        if (first >= last) continue;
+
+        for (size_t y = first; y < last; ++y) {
+            uint8_t *row = rgba + y * stride;
+            if (separation > 0) {
+                shift_plate(row, width, 0, separation);
+                shift_plate(row, width, 2, separation);
+            }
+            if (ink == 0 && grain == 0) continue;
+            for (size_t x = 0; x < width; ++x) {
+                uint8_t *px = row + x * 4;
+                if (!px[3]) continue;
+                float inverse = 1.0f / px[3];
+                float light = (0.25f * px[0] + 0.55f * px[1] + 0.20f * px[2]) * inverse;
+                float mid = 4 * light * (1 - light);
+                // Process inks have a narrower gamut than the display. Give the most vivid colors
+                // a little of the other inks, keeping paper whites and neutral grays intact.
+                float high = fmaxf(px[0], fmaxf(px[1], px[2])) * inverse;
+                float low = fminf(px[0], fminf(px[1], px[2])) * inverse;
+                float scatter = ink * light * (high - low) * (1 - high * high * high * high);
+                float texture = grain * (0.085f + 0.69f * mid * mid);
+                // Roughen the dot edges, especially where the ink is thickest.
+                float jitter = grain * (3 - 2 * light) / spacing;
+                float u = x * cosine + y * sine + (hash_noise(x, y, seed + 6) - 0.5f) * jitter;
+                float v = y * cosine - x * sine + (hash_noise(x, y, seed + 7) - 0.5f) * jitter;
+                for (int c = 0; c < 3; ++c) {
+                    float color = px[c] * inverse;
+                    color += scatter * (0.65f * light - color);
+                    float dotGain = 0.75f * color * (1 - color);
+                    float tone = color + ink * (black[c] * (1 - color) + (paper[c] - 1) * color - dotGain);
+                    float strength = ink * (shadowDots[c] * (1 - mid) + 0.36f * mid);
+                    float shift = (1 - c) * separation;
+                    float screen = print_screen(u + shift * cosine, v - shift * sine, tone, spacing);
+                    float noise = hash_noise(x, y, seed + c) + hash_noise(x, y, seed + c + 3) - 1;
+                    float value = tone + strength * (screen - tone) + texture * noise;
+                    px[c] = (uint8_t)lroundf(clamp01(value) * px[3]);
+                }
+            }
+        }
+
+    }
+}
+    if (distress > 0) print_wear(rgba, width, height, stride, distress, seed + 8);
+}
+
 void dither_quantize16(const uint16_t *wide, uint8_t *rgba, size_t width, size_t height, size_t stride) {
     {
     const size_t band_rows_ = (height), band_count_ = band_rows_ < 64 ? 1 : 32, band_size_ = (band_rows_ + band_count_ - 1) / band_count_;
@@ -331,6 +438,7 @@ void dither_quantize16(const uint16_t *wide, uint8_t *rgba, size_t width, size_t
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             uint8_t *out = rgba + y * stride;
             const uint16_t *in = wide + y * width * 4;
@@ -377,8 +485,9 @@ static int draw_lines(uint8_t *rgba, size_t width, size_t height, size_t stride,
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t firstLine = (size_t)band_index_ * band_size_, lastLine = firstLine + band_size_ < band_rows_ ? firstLine + band_size_ : band_rows_;
         if (firstLine >= lastLine) continue;
+
             float *copy = malloc(width * sizeof(float));
-            if (!copy) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_3; }
+            if (!copy) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_4; }
             for (size_t line = firstLine; line < lastLine; ++line) {
                 float *row = lift + line * width;
                 for (int pass = 0; pass < 3; ++pass) {
@@ -394,7 +503,7 @@ static int draw_lines(uint8_t *rgba, size_t width, size_t height, size_t stride,
             }
             free(copy);
 
-kernel_band_end_3: ;
+kernel_band_end_4: ;
     }
 }
         if (failed) { free(tone); free(lift); free(spread); return 0; }
@@ -406,6 +515,7 @@ kernel_band_end_3: ;
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t firstLine = (size_t)band_index_ * band_size_, lastLine = firstLine + band_size_ < band_rows_ ? firstLine + band_size_ : band_rows_;
         if (firstLine >= lastLine) continue;
+
                 for (size_t line = firstLine; line < lastLine; ++line) {
                     const float *above = lift + (line ? line - 1 : 0) * width, *here = lift + line * width;
                     const float *below = lift + (line + 1 < lines ? line + 1 : line) * width;
@@ -433,8 +543,9 @@ kernel_band_end_3: ;
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         float *cover = malloc(height * sizeof(float) * 4);
-        if (!cover) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_5; }
+        if (!cover) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_6; }
         float *color = cover + height;
         for (size_t x = first; x < last; ++x) {
             memset(cover, 0, height * sizeof(float));
@@ -490,7 +601,7 @@ kernel_band_end_3: ;
         }
         free(cover);
 
-kernel_band_end_5: ;
+kernel_band_end_6: ;
     }
 }
     free(tone); free(lift);
@@ -518,6 +629,7 @@ int scanlines_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, c
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
         for (size_t y = first; y < last; ++y) {
             const uint8_t *row = rgba + y * stride;
             for (size_t x = 0; x < width; ++x) {
@@ -545,6 +657,7 @@ int scanlines_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, c
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t firstLine = (size_t)band_index_ * band_size_, lastLine = firstLine + band_size_ < band_rows_ ? firstLine + band_size_ : band_rows_;
         if (firstLine >= lastLine) continue;
+
         for (size_t line = firstLine; line < lastLine; ++line) {
             size_t top = line * spacing, bottom = top + spacing < height ? top + spacing : height;
             // A slow wave down the screen with a quicker one over it, as a CRT's picture wavers when its sync drifts.
@@ -581,8 +694,9 @@ int scanlines_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, c
     for (long band_index_ = 0; band_index_ < (long)band_count_; ++band_index_) {
         size_t first = (size_t)band_index_ * band_size_, last = first + band_size_ < band_rows_ ? first + band_size_ : band_rows_;
         if (first >= last) continue;
+
             uint8_t *copy = malloc(width * 4);
-            if (!copy) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_8; }
+            if (!copy) { _Pragma("omp atomic write") failed = 1; goto kernel_band_end_9; }
             for (size_t y = first; y < last; ++y) {
                 uint8_t *row = rgba + y * stride;
                 memcpy(copy, row, width * 4);
@@ -596,7 +710,7 @@ int scanlines_apply(uint8_t *rgba, size_t width, size_t height, size_t stride, c
             }
             free(copy);
 
-kernel_band_end_8: ;
+kernel_band_end_9: ;
     }
 }
         if (failed) return 0;

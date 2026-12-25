@@ -3,6 +3,8 @@
 import sys
 path = sys.argv[1]
 s = open(path).read()
+# Mesh warp's vertex is a clang vector type; GCC and C++ take the same four doubles as a struct (see port-kernel.py).
+s = s.replace("typedef double MeshVertex __attribute__((ext_vector_type(4)));", "typedef struct { double x, y, z, w; } MeshVertex;")
 if "__cplusplus" in s:
     sys.exit(0)
 OPEN, CLOSE = '#ifdef __cplusplus\nextern "C" {\n#endif\n', '#ifdef __cplusplus\n}\n#endif\n'

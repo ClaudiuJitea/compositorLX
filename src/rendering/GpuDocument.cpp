@@ -136,7 +136,7 @@ Plan plan(const Document &document, int firstTopLevel) {
     scope(std::nullopt, -1, 0, 1);
     return p;
 }
-quint64 estimate(const Plan &p, QSize region) {
+quint64 estimate(const Plan &p, QSize region, QSize canvas) {
     const quint64 area = quint64(region.width()) * region.height();
     const quint64 canvasBytes = p.deep ? 16 : 4;
     // The running canvas, the incoming surface and its masked copy.
@@ -147,8 +147,13 @@ quint64 estimate(const Plan &p, QSize region) {
         const Layer &l = *s.layer;
         if (!l.adjustment.isEmpty()) {
             const QString kind = l.adjustment.value("kind").toString();
-            const quint64 copies = kind == "Progressive Blur" ? 8 : kind == "RGB Split" ? 3 : 4;
-            widest = std::max(widest, area * canvasBytes * copies);
+            // A Bloom threshold works in float planes padded by the blur's reach.
+            const quint64 copies = kind == "Progressive Blur" ? 8 : kind == "RGB Split" ? 3
+                                   : kind == "Bloom / Glow" && bloomFromJson(l.adjustment).threshold > 0 ? 28 : 4;
+            // These two blur a copy extended past the picture's edges.
+            const int room = kind == "Gaussian Blur" || kind == "Progressive Blur" ? adjustmentReach(l.adjustment, canvas) : 0;
+            const quint64 extended = (quint64(region.width()) + 2 * room) * (quint64(region.height()) + 2 * room);
+            widest = std::max(widest, extended * canvasBytes * copies);
             continue;
         }
         const quint64 layerBpp = DeepImage::isHDR(l.image) ? 16 : DeepImage::isDeep(l.image) ? 8 : 4;
@@ -202,11 +207,15 @@ int adjustment(GpuGraph &g, int input, const QJsonObject &settings, QPoint origi
         return g.pass(GpuOp::Exposure, input, -1, p, bytes8);
     }
     if (kind == "Gaussian Blur")
-        return g.gaussian(input, settings.value("blurRadius").toDouble(10), true);
+        return GpuOperations::appendExtended(g, input, adjustmentReach(settings, canvas), bytes8, [&](int picture) {
+            return g.gaussian(picture, settings.value("blurRadius").toDouble(10), true);
+        });
     if (kind == "Bloom / Glow") {
         const auto s = bloomFromJson(settings);
         if (s.amount <= 0 || s.radius <= 0)
             return input;
+        if (s.threshold > 0)
+            return GpuOperations::appendThresholdBloom(g, input, s.amount, std::clamp(s.radius, 1., 150.), s.threshold, false, bytes8);
         p[GpuParam::Bloom::amount] = std::clamp(s.amount, 0., 100.) / 50.;
         const int soft = g.gaussian(input, std::clamp(s.radius, 1., 150.), true);
         return g.pass(GpuOp::Bloom, input, soft, p, bytes8);
@@ -216,9 +225,12 @@ int adjustment(GpuGraph &g, int input, const QJsonObject &settings, QPoint origi
         int output = -1;
         if (kind == "Progressive Blur") {
             auto value = progressiveFromJson(settings, canvas);
-            value.start -= origin;
-            value.end -= origin;
-            output = GpuOperations::appendProgressive(g, input, value, bytes8);
+            const int room = adjustmentReach(settings, canvas);
+            value.start += QPointF(room, room) - origin;
+            value.end += QPointF(room, room) - origin;
+            output = GpuOperations::appendExtended(g, input, room, bytes8, [&](int picture) {
+                return GpuOperations::appendProgressive(g, picture, value, bytes8);
+            });
         } else {
             auto value = rgbSplitFromJson(settings, canvas);
             value.center -= origin;
@@ -243,7 +255,8 @@ int adjustment(GpuGraph &g, int input, const QJsonObject &settings, QPoint origi
         return GpuOperations::appendGradientMap(g, input, RasterOperations::gradientMapTable(RasterOperations::gradientMapFromJson(settings)), bytes8);
     if (kind == "Motion Blur") {
         const auto s = RasterOperations::motionFromJson(settings);
-        return GpuOperations::appendMotion(g, input, s.angle, s.distance, bytes8, origin);
+        // The canvas's edge pixels carry on past it (mac 3ceab24); a tile's own edges lie beyond the streaks' reach.
+        return GpuOperations::appendMotion(g, input, s.angle, s.distance, bytes8, origin, true);
     }
     // Noise and grain are keyed to document pixels (the CPU renders them over the whole canvas from its corner).
     if (kind == "Add Noise") {
@@ -396,7 +409,7 @@ size_t shapeKey(const Document &document, const Plan &p) {
 } // namespace
 quint64 estimateGpuDocumentBytes(const Document &document, QSize region) {
     const Plan p = plan(document, 0);
-    return p.supported ? estimate(p, region) : 0;
+    return p.supported ? estimate(p, region, document.canvasSize) : 0;
 }
 QImage tryGpuDocument(const Document &document, const QImage &base, int firstTopLevel) {
     if (!GpuRenderer::shouldAttempt(document.canvasSize, std::max<qsizetype>(1, document.layers.size()) * 8))
@@ -411,12 +424,12 @@ QImage tryGpuDocument(const Document &document, const QImage &base, int firstTop
     // Decide the tiling from the document alone, before any CPU preparation (A1).
     const quint64 budget = GpuRenderer::memoryBudgetBytes() * 8 / 10;
     int tile = 0;
-    if (estimate(p, canvas.size()) > budget) {
+    if (estimate(p, canvas.size(), canvas.size()) > budget) {
         // Tiles need every filter's reach as overlap; a huge reach is not worth tiling.
         if (p.halo > 512)
             return {};
         for (int side : {4096, 2048, 1024, 512})
-            if (estimate(p, QSize(side + 2 * p.halo, side + 2 * p.halo)) <= budget) {
+            if (estimate(p, QSize(side + 2 * p.halo, side + 2 * p.halo), canvas.size()) <= budget) {
                 tile = side;
                 break;
             }

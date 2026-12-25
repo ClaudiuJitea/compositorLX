@@ -45,25 +45,30 @@ QImage dithered(const QImage &image)
                       out.height(), out.bytesPerLine());
     return out;
 }
+QImage normalizing(const QImage &image, const std::function<QImage(const QImage &)> &op)
+{
+    const QImage input = canonical(image);
+    QImage normal(input.size(), QImage::Format_RGBA64_Premultiplied);
+    std::vector<float> scales(size_t(input.width()) * input.height());
+    deep_hdr_normalize(reinterpret_cast<const uint16_t *>(input.constBits()), input.bytesPerLine(),
+                       reinterpret_cast<uint16_t *>(normal.bits()), normal.bytesPerLine(), scales.data(),
+                       input.width(), input.height());
+    const QImage result = op(normal);
+    if (result.isNull())
+        return {};
+    QImage out(input.size(), input.format());
+    deep_hdr_restore(reinterpret_cast<const uint16_t *>(result.constBits()), result.bytesPerLine(),
+                     scales.data(), reinterpret_cast<uint16_t *>(out.bits()), out.bytesPerLine(),
+                     out.width(), out.height());
+    return out;
+}
 QImage through(const QImage &image, const std::function<QImage(const QImage &)> &op, bool mixes)
 {
     if (!isDeep(image))
         return op(image);
     const QImage input = canonical(image);
     if (isHDR(input)) {
-        QImage normal(input.size(), QImage::Format_RGBA64_Premultiplied);
-        std::vector<float> scales(size_t(input.width()) * input.height());
-        deep_hdr_normalize(reinterpret_cast<const uint16_t *>(input.constBits()), input.bytesPerLine(),
-                           reinterpret_cast<uint16_t *>(normal.bits()), normal.bytesPerLine(), scales.data(),
-                           input.width(), input.height());
-        const QImage result = through(normal, op, mixes);
-        if (result.isNull())
-            return {};
-        QImage out(input.size(), input.format());
-        deep_hdr_restore(reinterpret_cast<const uint16_t *>(result.constBits()), result.bytesPerLine(),
-                         scales.data(), reinterpret_cast<uint16_t *>(out.bits()), out.bytesPerLine(),
-                         out.width(), out.height());
-        return out;
+        return normalizing(input, [&](const QImage &normal) { return through(normal, op, mixes); });
     }
     const auto *deep = reinterpret_cast<const uint16_t *>(input.constBits());
     const auto run = [&](int step, int channel) {
@@ -101,20 +106,7 @@ QImage lookup(const QImage &image, const std::function<QImage(const QImage &)> &
     if (!isDeep(image))
         return op(image);
     if (isHDR(image)) {
-        const QImage input = canonical(image);
-        QImage normal(input.size(), QImage::Format_RGBA64_Premultiplied);
-        std::vector<float> scales(size_t(input.width()) * input.height());
-        deep_hdr_normalize(reinterpret_cast<const uint16_t *>(input.constBits()), input.bytesPerLine(),
-                           reinterpret_cast<uint16_t *>(normal.bits()), normal.bytesPerLine(), scales.data(),
-                           input.width(), input.height());
-        const QImage result = lookup(normal, op);
-        if (result.isNull())
-            return {};
-        QImage out(input.size(), input.format());
-        deep_hdr_restore(reinterpret_cast<const uint16_t *>(result.constBits()), result.bytesPerLine(),
-                         scales.data(), reinterpret_cast<uint16_t *>(out.bits()), out.bytesPerLine(),
-                         out.width(), out.height());
-        return out;
+        return normalizing(image, [&](const QImage &normal) { return lookup(normal, op); });
     }
     constexpr int side = 33;
     QImage samples(side * side, side, QImage::Format_RGBA8888_Premultiplied);
@@ -228,9 +220,9 @@ QImage gaussianBlur(const QImage &image, double radius)
         }
     return result.convertToFormat(image.format());
 }
-QImage motionBlur(const QImage &image, double angle, double distance)
+QImage motionBlur(const QImage &image, double angle, double distance, bool carryEdges, QPoint origin)
 {
-    if (auto gpu = GpuOperations::motion(image,angle,distance); !gpu.isNull()) return gpu;
+    if (auto gpu = GpuOperations::motion(image,angle,distance,carryEdges,origin); !gpu.isNull()) return gpu;
     if (image.isNull() || !std::isfinite(angle) || !std::isfinite(distance) || distance <= 0) return image;
     const QImage input = floating(image);
     const double radians = std::clamp(angle,-90.0,90.0)*3.14159265358979323846/180;
@@ -239,13 +231,35 @@ QImage motionBlur(const QImage &image, double angle, double distance)
     const int width = horizontal ? input.width() : input.height(), height = horizontal ? input.height() : input.width();
     const double major = horizontal ? dx : dy, slope = (horizontal ? dy : dx)/major;
     const int reach = std::max(0,int(std::lround(std::clamp(distance,1.0,2000.0)*std::abs(major)/2)));
+    const int first = horizontal ? origin.x() : origin.y();
+    const auto sheared = [slope, first, base = std::lround(slope*first)](int u) { return int(std::lround(slope*(u+first))-base); };
     std::vector<int> shifts(size_t(width),0);
     int low = 0, high = 0;
     for (int x = 0; x < width; ++x) {
-        shifts[size_t(x)] = int(std::lround(slope*x));
+        shifts[size_t(x)] = sheared(x);
         low = std::min(low,shifts[size_t(x)]); high = std::max(high,shifts[size_t(x)]);
     }
     QImage out(input.size(),input.format()); out.fill(Qt::transparent);
+    if (carryEdges) {
+        // Every column the streaks reach, the ones past the picture standing for its edges.
+        const int columns = width+2*reach;
+        std::vector<int> along(static_cast<size_t>(columns));
+        for (int i = 0; i < columns; ++i) along[size_t(i)] = sheared(i-reach);
+        std::vector<double> sums(size_t(columns+1)*4,0);
+        for (int r = -high; r < height-low; ++r) {
+            for (int i = 0; i < columns; ++i) {
+                const int x = std::clamp(i-reach,0,width-1), y = std::clamp(r+along[size_t(i)],0,height-1);
+                const float *pixel = reinterpret_cast<const float *>(input.constScanLine(horizontal?y:x))+(horizontal?x:y)*4;
+                for (int c=0;c<4;++c) sums[size_t(i+1)*4+c] = sums[size_t(i)*4+c]+pixel[c];
+            }
+            for (int x = 0; x < width; ++x) {
+                const int y = r+shifts[size_t(x)]; if (y<0 || y>=height) continue;
+                auto *pixel = reinterpret_cast<float *>(out.scanLine(horizontal?y:x))+(horizontal?x:y)*4;
+                for (int c=0;c<4;++c) pixel[c] = float((sums[size_t(x+2*reach+1)*4+c]-sums[size_t(x)*4+c])/(2*reach+1));
+            }
+        }
+        return out.convertToFormat(image.format());
+    }
     std::vector<double> sums(size_t(width+1)*4,0);
     for (int r = -high; r < height-low; ++r) {
         for (int x = 0; x < width; ++x) {

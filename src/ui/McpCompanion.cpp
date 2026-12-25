@@ -63,6 +63,12 @@ QJsonArray makeTools()
                                                    {QStringLiteral("height"), number}, {QStringLiteral("rotation"), number},
                                                    {QStringLiteral("flip_x"), boolean}, {QStringLiteral("flip_y"), boolean}}},
         {QStringLiteral("additionalProperties"), false}};
+    const QJsonObject raw{{QStringLiteral("type"), QStringLiteral("object")},
+        {QStringLiteral("properties"), QJsonObject{{QStringLiteral("exposure"), range("number", -3, 3)}, {QStringLiteral("temperature"), range("number", 2000, 12000)},
+                                                   {QStringLiteral("tint"), range("number", -150, 150)}, {QStringLiteral("boost"), range("number", 0, 1)},
+                                                   {QStringLiteral("noise_reduction"), range("number", 0, 1)}, {QStringLiteral("lens_correction"), boolean},
+                                                   {QStringLiteral("highlight_recovery"), boolean}}},
+        {QStringLiteral("additionalProperties"), false}};
     const QJsonObject point{{QStringLiteral("type"), QStringLiteral("object")},
         {QStringLiteral("properties"), QJsonObject{{QStringLiteral("x"), number}, {QStringLiteral("y"), number}}},
         {QStringLiteral("required"), QJsonArray{QStringLiteral("x"), QStringLiteral("y")}}, {QStringLiteral("additionalProperties"), false}};
@@ -80,7 +86,9 @@ QJsonArray makeTools()
                                        "dialog brings Compositor forward for the person to finish it."), {{QStringLiteral("command_id"), string}});
     tool("preview", QStringLiteral("Render a flattened PNG preview of the active project, up to 960 pixels on its longer side."), {}, {}, true, true);
     tool("import_media", QStringLiteral("Import a local image, GIF, or movie into the active project as a layer. Movie layers link to "
-                                        "the original file. RAW and Photoshop imports may need interaction in the app."), {{QStringLiteral("path"), string}});
+                                        "the original file. For RAW files, pass raw to develop without a dialog using as-shot settings plus any overrides "
+                                        "(exposure in EV, temperature in Kelvin). Use {} for as-shot. Otherwise RAW and Photoshop imports may need "
+                                        "interaction in the app."), {{QStringLiteral("path"), string}}, {{QStringLiteral("raw"), raw}});
     tool("save_project", QStringLiteral("Save an already named project to its current .comp file."));
     tool("save_project_copy", QStringLiteral("Write a .comp copy to a new local path, leaving the open tab attached to its current file."),
          {{QStringLiteral("path"), string}});
@@ -207,10 +215,10 @@ QString validate(const QJsonValue &value, const QJsonObject &schema, const QStri
             if (!object.contains(required.toString())) return QStringLiteral("Missing required fields in %1.").arg(label);
         if (schema.value(QStringLiteral("additionalProperties")) == QJsonValue(false))
             for (auto it = object.begin(); it != object.end(); ++it)
-                if (!properties.contains(it.key())) return QStringLiteral("Unexpected fields in %1.").arg(label);
+                if (!properties.contains(it.key())) return QStringLiteral("Unexpected field %1.%2.").arg(label, it.key());
         for (auto it = object.begin(); it != object.end(); ++it)
             if (properties.value(it.key()).isObject())
-                if (QString problem = validate(it.value(), properties.value(it.key()).toObject(), it.key()); !problem.isEmpty()) return problem;
+                if (QString problem = validate(it.value(), properties.value(it.key()).toObject(), label + QLatin1Char('.') + it.key()); !problem.isEmpty()) return problem;
     }
     if (value.isArray() && schema.value(QStringLiteral("items")).isObject()) {
         const QJsonArray array = value.toArray();
@@ -336,10 +344,17 @@ QJsonObject sendToEditor(const QJsonObject &request, double timeout, const QStri
             QThread::msleep(250);
         }
     }
-    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    // The editor says when it takes the request, then answers it.
+    QJsonObject asked = request;
+    asked.insert(QStringLiteral("acknowledge"), true);
+    socket.write(QJsonDocument(asked).toJson(QJsonDocument::Compact) + '\n');
     socket.flush();
+    static const QByteArray acknowledgement = QByteArrayLiteral("{\"taken\":true}\n");
+    bool taken = false;
     QByteArray reply;
-    while (!reply.endsWith('\n')) {
+    while (true) {
+        if (!taken && reply.startsWith(acknowledgement)) { taken = true; reply.remove(0, acknowledgement.size()); }
+        if (reply.endsWith('\n')) break;
         const qint64 left = budget - clock.elapsed();
         if (left <= 0) break;
         if (socket.bytesAvailable() == 0 && !socket.waitForReadyRead(int(std::min<qint64>(left, 1000)))) {
@@ -349,7 +364,10 @@ QJsonObject sendToEditor(const QJsonObject &request, double timeout, const QStri
         reply += socket.readAll();
     }
     if (!reply.endsWith('\n'))
-        return error(QStringLiteral("Compositor didn’t respond. Check for an open dialog, and inspect the project before retrying an edit."));
+        return error(taken ? QStringLiteral("Compositor took the request but didn’t answer in time. Check for an open dialog, and inspect the "
+                                            "project before retrying an edit.")
+                           : QStringLiteral("Compositor didn’t pick up the request, so nothing was changed. Check that it’s running and up to "
+                                            "date, then try again."));
     const QJsonDocument parsed = QJsonDocument::fromJson(reply);
     if (!parsed.isObject()) return error(QStringLiteral("Compositor's reply couldn't be read."));
     return parsed.object();

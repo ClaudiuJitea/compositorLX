@@ -111,9 +111,10 @@ CameraRawStage whiteBalance(double temperature, double tint)
 }
 Brightness brightness(const QImage &image)
 {
-    const QImage rgba = image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    const bool deep = image.format() == QImage::Format_RGBA64_Premultiplied;
+    const QImage rgba = deep ? image : image.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
     double out[3]{};
-    camera_raw_statistics(rgba.constBits(), rgba.width(), rgba.height(), rgba.bytesPerLine(), out);
+    (deep ? camera_raw_statistics_16 : camera_raw_statistics)(rgba.constBits(), rgba.width(), rgba.height(), rgba.bytesPerLine(), out);
     return {out[0] * 255, out[1] * 255, out[2] * 255};
 }
 std::vector<CameraRawStage> stages(const CameraRawSettings &s, const Brightness &b, Part part)
@@ -243,7 +244,7 @@ std::optional<std::pair<double, double>> neutralize(double red, double green, do
     }
     return std::pair{temperature, tint};
 }
-void applyShadows(QImage &image, double amount, double scale)
+void applyShadows(QImage &image, double amount, double scale, const QImage &shown)
 {
     if (amount == 0)
         return;
@@ -284,7 +285,11 @@ void applyShadows(QImage &image, double amount, double scale)
     for (int i = 0; i < per; ++i)
         coefficients[i] =
             float(coefficient(values[index], i) * (1 - t) + coefficient(values[index + 1], i) * t);
-    adjust_camera_raw_shadows(image.bits(), image.width(), image.height(), image.bytesPerLine(),
-                              coefficients.data(), xCount, f32(18), f32(22), kCount, f32(26), f32(30));
+    const bool deep = image.format() == QImage::Format_RGBA64_Premultiplied;
+    uint8_t *pixels = image.bits();
+    const uint8_t *seen = shown.isNull() ? pixels : shown.constBits();
+    (deep ? adjust_camera_raw_shadows_16 : adjust_camera_raw_shadows)(
+        pixels, image.width(), image.height(), image.bytesPerLine(), coefficients.data(), xCount, f32(18), f32(22),
+        kCount, f32(26), f32(30), seen, shown.isNull() ? image.bytesPerLine() : shown.bytesPerLine());
 }
 } // namespace compositor::CameraRawTables

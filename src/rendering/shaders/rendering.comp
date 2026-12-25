@@ -578,11 +578,16 @@ void main() {
     if (operation >= OP_LENS_POINT && operation <= OP_LENS_REDUCE) { lens(xy, operation); return; }
     if (xy.x >= p.width || xy.y >= p.height) return;
     uint index = uint(xy.y) * p.width + uint(xy.x);
-    vec4 a = (operation == OP_TRANSFORM || operation == OP_CLEAR) ? vec4(0) : loadSource(index);
+    bool shifted = operation == OP_COPY && p.v[COPY_SOURCE_WIDTH] != 0;
+    vec4 a = (operation == OP_TRANSFORM || operation == OP_CLEAR || shifted) ? vec4(0) : loadSource(index);
     vec4 o = a;
 
     if (operation == OP_CLEAR) {
         o = vec4(0);
+    } else if (shifted) {
+        ivec2 size = ivec2(p.v[COPY_SOURCE_WIDTH], p.v[COPY_SOURCE_HEIGHT]);
+        ivec2 q = clamp(xy + ivec2(p.v[COPY_DX], p.v[COPY_DY]), ivec2(0), size - 1);
+        o = loadSource(uint(q.y * size.x + q.x));
     } else if (operation == OP_INVERT) {
         o.rgb = vec3(a.a) - a.rgb;
     } else if (operation == OP_EXPOSURE) {
@@ -655,8 +660,21 @@ void main() {
         vec4 b = loadAux(index);
         o = a * (p.v[MASK_USE_ALPHA] == 0 ? b.r : b.a) * p.v[MASK_FACTOR];
     } else if (operation == OP_BLOOM) {
-        vec4 b = loadAux(index) * p.v[BLOOM_AMOUNT];
-        if (p.v[BLOOM_DEEP] == 0) {
+        int stage = int(p.v[BLOOM_STAGE]);
+        if (stage == 1 || stage == 2) {
+            float light = clamp((dot(a.rgb, vec3(.2126, .7152, .0722)) - p.v[BLOOM_CUTOFF]) * p.v[BLOOM_GAIN], 0, 1);
+            o = stage == 1 ? a * light : vec4(light, light, light, 1);
+            store(index, o);
+            return;
+        }
+        vec4 b = loadAux(index) * (stage == 0 ? p.v[BLOOM_AMOUNT] : 1);
+        if (stage == 3) o = a * (1 - b.r);
+        else if (stage == 4) o = a + b;
+        else if (stage == 5) {
+            o = a + (max(a, b) - a) * p.v[BLOOM_AMOUNT];
+            o.a = min(o.a, 1);
+            if (p.v[BLOOM_DEEP] == 0) o.rgb = clamp(o.rgb, vec3(0), vec3(o.a));
+        } else if (p.v[BLOOM_DEEP] == 0) {
             b = min(b, vec4(1));
             o = a + b * (1 - a);
         } else {
@@ -675,6 +693,7 @@ void main() {
             float shear = slope * (x + i + origin);
             int sx = x + i, sy = y + int(sign(shear) * floor(abs(shear) + .5)) - base;
             ivec2 q = horizontal ? ivec2(sx, sy) : ivec2(sy, sx);
+            if (p.v[MOTION_BLUR_CARRY] != 0) q = clamp(q, ivec2(0), ivec2(p.width - 1, p.height - 1));
             if (all(greaterThanEqual(q, ivec2(0))) && q.x < p.width && q.y < p.height)
                 o += loadSource(uint(q.y) * p.width + uint(q.x));
         }

@@ -62,16 +62,6 @@ QImage ScanlinesSettings::apply(const QImage &image) const
     p.light[2] = byte(light.blue);
     if (!scanlines_apply(out.bits(), out.width(), out.height(), out.bytesPerLine(), &p))
         return {};
-    if (s.glow > 0) {
-        const double sigma = s.lineSpacing * 3 + 3;
-        const int shrink = std::max(1, int(std::floor(sigma / 4)));
-        QImage small = out.scaled(std::max(1, out.width() / shrink), std::max(1, out.height() / shrink),
-                                  Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
-        const QImage bloom = compositor::RasterOperations::gaussianBlur(small, sigma / shrink)
-                                 .scaled(out.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation)
-                                 .convertToFormat(out.format());
-        dither_glow(out.bits(), bloom.constBits(), out.width(), out.height(), out.bytesPerLine(),
-                    float(s.glow / 100 * 2.5));
-    }
+    if (s.glow > 0) compositor::RasterOperations::addGlow(out, out, s.lineSpacing * 3 + 3, s.glow / 100 * 2.5);
     return out;
 }

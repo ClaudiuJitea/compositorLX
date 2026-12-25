@@ -21,6 +21,8 @@
 #include "rendering/RasterOperations.h"
 #include "rendering/Dither.h"
 #include "ui/SliderTracks.h"
+#include "ui/FilterControls.h"
+#include "ui/FilterMenuSettings.h"
 #include "rendering/SubjectRemoval.h"
 #include "ui/CanvasWidget.h"
 #include "ui/LayerListModel.h"
@@ -349,36 +351,6 @@ public:
     }
 };
 
-class SnapSlider final : public QSlider {
-public:
-    using QSlider::QSlider;
-    // mac CameraRawSliderView: a double-click on the knob restores the control's default.
-    std::function<void()> onReset;
-protected:
-    void mouseDoubleClickEvent(QMouseEvent *event) override
-    {
-        if (onReset && event->button() == Qt::LeftButton) {
-            QStyleOptionSlider option; initStyleOption(&option);
-            if (style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this).contains(event->position().toPoint())) { onReset(); event->accept(); return; }
-        }
-        QSlider::mouseDoubleClickEvent(event);
-    }
-    void mousePressEvent(QMouseEvent *event) override
-    {
-        if (event->button() == Qt::LeftButton && orientation() == Qt::Horizontal && isEnabled()) {
-            QStyleOptionSlider option; initStyleOption(&option);
-            const QRect handle = style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderHandle, this);
-            if (!handle.contains(event->position().toPoint())) {
-                const QRect groove = style()->subControlRect(QStyle::CC_Slider, &option, QStyle::SC_SliderGroove, this);
-                const int travel = std::max(1, groove.width() - handle.width());
-                const int position = std::clamp(qRound(event->position().x() - groove.left() - handle.width() / 2.0), 0, travel);
-                setValue(QStyle::sliderValueFromPosition(minimum(), maximum(), position, travel, option.upsideDown));
-            }
-        }
-        QSlider::mousePressEvent(event);
-    }
-};
-
 // An adjustment layer's panel has no Preview checkbox: it only put back the settings the layer opened with, and the
 // layer's eye shows the picture without it (mac 2d44b8d). The preview stays on.
 void hideLivePreview(QDialog &dialog, bool live)
@@ -388,20 +360,19 @@ void hideLivePreview(QDialog &dialog, bool live)
         if (box->objectName() == QStringLiteral("filterPreview") || box->objectName() == QStringLiteral("levelsPreview")) { box->setChecked(true); box->hide(); }
 }
 
-double arrowStep(const QDoubleSpinBox *field);
-
 int runFloatingDialog(QDialog &dialog)
 {
     MainWindow *window = dynamic_cast<MainWindow *>(dialog.parentWidget());
     CanvasWidget *canvas = window ? window->findChild<CanvasWidget *>() : nullptr;
     const bool canvasWasBlocked = canvas && canvas->editorInteractionBlocked();
     if (canvas) canvas->setEditorInteractionBlocked(true);
-    QVector<QPair<QAction *, bool>> actionStates;
+    // Guarded: a menu may drop one of its actions while the panel is open.
+    QVector<QPair<QPointer<QAction>, bool>> actionStates;
     QVector<QPair<QWidget *, bool>> widgetStates;
     if (window) {
         for (QAction *action : window->findChildren<QAction *>()) {
             if (action->property("availableWhileEditing").toBool()) continue;
-            actionStates.push_back(qMakePair(action, action->isEnabled())); action->setEnabled(false);
+            actionStates.push_back(qMakePair(QPointer<QAction>(action), action->isEnabled())); action->setEnabled(false);
         }
         for (const QString &name : {QStringLiteral("tabBar"), QStringLiteral("transformBar"), QStringLiteral("toolRail"), QStringLiteral("inspector")}) if (QWidget *widget = window->findChild<QWidget *>(name)) { widgetStates.push_back(qMakePair(widget, widget->isEnabled())); widget->setEnabled(false); }
     }
@@ -411,6 +382,17 @@ int runFloatingDialog(QDialog &dialog)
     const auto children = dialog.findChildren<QCheckBox *>();
     const bool filterPanel = std::any_of(children.begin(), children.end(), [](const QCheckBox *box) { return box->objectName() == QLatin1String("filterPreview"); });
     if ((filterPanel || dialog.property("panelUndo").toBool()) && !dialog.property("noPanelUndo").toBool()) PanelUndo::attach(dialog);
+    // A filter's panel says when a selection limits it (mac FilterSheet); an adjustment layer's has its own mask instead.
+    const bool shownPreview = std::any_of(children.begin(), children.end(), [](const QCheckBox *box) { return box->objectName() == QLatin1String("filterPreview") && !box->isHidden(); });
+    if (auto *column = qobject_cast<QVBoxLayout *>(dialog.layout()); column && shownPreview && window && window->session().document() && window->session().document()->selection
+        && !dialog.findChild<QLabel *>(QStringLiteral("limitedToSelection"))) {
+        auto *limited = new QLabel(MainWindow::tr("Limited to the selection"), &dialog);
+        limited->setObjectName(QStringLiteral("limitedToSelection"));
+        limited->setEnabled(false);
+        int at = column->count();
+        for (int i = 0; i < column->count(); ++i) if (qobject_cast<QDialogButtonBox *>(column->itemAt(i)->widget())) at = i;
+        column->insertWidget(at, limited);
+    }
     // Up and Down step every number field by 1, or a tenth or hundredth where its range is narrow (mac 76dca78, 675efd1).
     for (QDoubleSpinBox *field : dialog.findChildren<QDoubleSpinBox *>()) field->setSingleStep(arrowStep(field));
     // Edit panels share one position: each opens where the last was left, keeping its top corner on the side it was
@@ -419,10 +401,16 @@ int runFloatingDialog(QDialog &dialog)
     // their controls line up.
     struct SharedPosition { QPoint corner; bool right = true; };
     static std::optional<SharedPosition> remembered;
+    constexpr int panelWidth = 420;   // macOS's 360, with room for the wider fonts and number fields here
     if (window) {
-        dialog.setMinimumWidth(std::max(dialog.minimumWidth(), 360));
+        // Never narrower than its rows need: a set minimum stands in for the layout's own, which would let its labels be cut
+        // off. The rows are measured as they'll be drawn, in the theme's font.
+        for (QWidget *child : dialog.findChildren<QWidget *>()) child->ensurePolished();
+        dialog.ensurePolished();
+        if (QLayout *rows = dialog.layout()) { rows->invalidate(); rows->activate(); }
+        dialog.setMinimumWidth(std::max({dialog.minimumWidth(), panelWidth, dialog.minimumSizeHint().width()}));
         // A dialog that was given a size keeps it (Camera Raw); the rest take what their layout asks for.
-        QSize size = dialog.testAttribute(Qt::WA_Resized) ? dialog.size() : dialog.sizeHint().expandedTo(QSize(360, 0));
+        QSize size = dialog.testAttribute(Qt::WA_Resized) ? dialog.size() : dialog.sizeHint().expandedTo(QSize(panelWidth, 0));
         size.setHeight(std::min(size.height(), std::max(300, window->height() - 120)));
         dialog.resize(size.expandedTo(dialog.minimumSize()));
         // Wayland leaves placing windows to the compositor (a client cannot move its own), so the panel goes wherever it
@@ -452,7 +440,7 @@ int runFloatingDialog(QDialog &dialog)
         remembered = SharedPosition{right ? QPoint(frame.left() + frame.width(), frame.top()) : frame.topLeft(), right};
     }
     for (const auto &[widget, enabled] : widgetStates) widget->setEnabled(enabled);
-    for (const auto &[action, enabled] : actionStates) action->setEnabled(enabled);
+    for (const auto &[action, enabled] : actionStates) if (action) action->setEnabled(enabled);
     if (canvas) canvas->setEditorInteractionBlocked(canvasWasBlocked);
     return dialog.result();
 }
@@ -546,157 +534,6 @@ QMessageBox::StandardButton showMessage(QWidget *parent, const QString &title, c
     if (result == QDialog::Rejected || result == QMessageBox::NoButton)
         return buttons.testFlag(QMessageBox::Cancel) ? QMessageBox::Cancel : QMessageBox::NoButton;
     return QMessageBox::StandardButton(result);
-}
-
-// A named colored track (property "sliderTrack" on the field, e.g. "cyanRed", "spectrum:120") and the double-click reset
-// value (property "resetValue", else 0 when the range has a zero, else the value the control starts with).
-void decorateSlider(SnapSlider *slider, QDoubleSpinBox *field)
-{
-    const QVariant resetProperty = field->property("resetValue");
-    const double reset = resetProperty.isValid() ? resetProperty.toDouble()
-        : (field->minimum() <= 0 && field->maximum() >= 0 ? 0.0 : field->value());
-    slider->onReset = [field, reset] { field->setValue(reset); };
-    const QString track = field->property("sliderTrack").toString();
-    const QString name = track.section(QLatin1Char(':'), 0, 0);
-    const double degrees = track.section(QLatin1Char(':'), 1, 1).toDouble();
-    if (name == QLatin1String("cyanRed")) SliderTrack::apply(slider, SliderTrack::cyanRed());
-    else if (name == QLatin1String("magentaGreen")) SliderTrack::apply(slider, SliderTrack::magentaGreen());
-    else if (name == QLatin1String("yellowBlue")) SliderTrack::apply(slider, SliderTrack::yellowBlue());
-    else if (name == QLatin1String("chroma")) SliderTrack::apply(slider, SliderTrack::chroma());
-    else if (name == QLatin1String("spectrum")) SliderTrack::apply(slider, SliderTrack::spectrum(degrees));
-    else if (name == QLatin1String("saturation")) SliderTrack::apply(slider, SliderTrack::saturation(degrees));
-    else if (name == QLatin1String("blackWhite")) SliderTrack::apply(slider, {Qt::black, Qt::white});
-}
-
-// mac FilterSettings: a filter's panel reopens with the values it was last committed with in this document.
-struct RememberedValue { QString key; QDoubleSpinBox *spin; };
-void rememberFilter(EditorSession &session, QDialog &dialog, bool live, const QString &prefix, const QList<RememberedValue> &values)
-{
-    if (!live) for (const RememberedValue &value : values) {
-        const QString key = prefix + QLatin1Char('.') + value.key;
-        if (session.filterMemory.contains(key)) value.spin->setValue(session.filterMemory.value(key).toDouble());
-    }
-    QObject::connect(&dialog, &QDialog::accepted, &dialog, [&session, values, prefix] {
-        for (const RememberedValue &value : values) session.filterMemory.insert(prefix + QLatin1Char('.') + value.key, value.spin->value());
-    });
-}
-
-void rememberToggle(EditorSession &session, QDialog &dialog, bool live, const QString &key, QCheckBox *box)
-{
-    if (!live && session.filterMemory.contains(key)) box->setChecked(session.filterMemory.value(key).toBool());
-    QObject::connect(&dialog, &QDialog::accepted, &dialog, [&session, key, box] { session.filterMemory.insert(key, box->isChecked()); });
-}
-
-QWidget *sliderField(QDoubleSpinBox *field, bool logarithmic = false)
-{
-    auto *container = new QWidget(field->parentWidget()); auto *layout = new QHBoxLayout(container); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(8);
-    auto *slider = new SnapSlider(Qt::Horizontal, container); slider->setRange(0, 1000); slider->setMinimumWidth(180); field->setMinimumWidth(86); field->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
-    if (!field->objectName().isEmpty()) slider->setObjectName(field->objectName() + QStringLiteral("Slider"));
-    const auto positionFor = [field, logarithmic](double value) {
-        const double minimum = field->minimum(), maximum = field->maximum();
-        if (logarithmic && minimum > 0) return qRound((std::log(value) - std::log(minimum)) / (std::log(maximum) - std::log(minimum)) * 1000);
-        return qRound((value - minimum) / (maximum - minimum) * 1000);
-    };
-    const auto valueFor = [field, logarithmic](int position) {
-        const double fraction = position / 1000.0, minimum = field->minimum(), maximum = field->maximum();
-        return logarithmic && minimum > 0 ? std::exp(std::log(minimum) + fraction * (std::log(maximum) - std::log(minimum))) : minimum + fraction * (maximum - minimum);
-    };
-    slider->setValue(positionFor(field->value()));
-    decorateSlider(slider, field);
-    QObject::connect(slider, &QSlider::valueChanged, field, [field, valueFor](int position) { field->setValue(valueFor(position)); });
-    QObject::connect(field, qOverload<double>(&QDoubleSpinBox::valueChanged), slider, [slider, positionFor](double value) { const QSignalBlocker blocker(slider); slider->setValue(positionFor(value)); });
-    layout->addWidget(slider, 1); layout->addWidget(field); return container;
-}
-
-void decorateSlider(SnapSlider *slider, QSpinBox *field)
-{
-    const QVariant resetProperty = field->property("resetValue");
-    const int reset = resetProperty.isValid() ? resetProperty.toInt() : (field->minimum() <= 0 && field->maximum() >= 0 ? 0 : field->value());
-    slider->onReset = [field, reset] { field->setValue(reset); };
-}
-
-QWidget *sliderField(QSpinBox *field)
-{
-    auto *container = new QWidget(field->parentWidget()); auto *layout = new QHBoxLayout(container); layout->setContentsMargins(0, 0, 0, 0); layout->setSpacing(8);
-    auto *slider = new SnapSlider(Qt::Horizontal, container); slider->setRange(0, 1000); slider->setMinimumWidth(180); field->setMinimumWidth(76); field->setSizePolicy(QSizePolicy::Minimum, QSizePolicy::Fixed);
-    if (!field->objectName().isEmpty()) slider->setObjectName(field->objectName() + QStringLiteral("Slider"));
-    const auto positionFor = [field](int value) { return qRound((value - field->minimum()) / double(field->maximum() - field->minimum()) * 1000); };
-    slider->setValue(positionFor(field->value()));
-    decorateSlider(slider, field);
-    QObject::connect(slider, &QSlider::valueChanged, field, [field](int position) { field->setValue(qRound(field->minimum() + position / 1000.0 * (field->maximum() - field->minimum()))); });
-    QObject::connect(field, &QSpinBox::valueChanged, slider, [slider, positionFor](int value) { const QSignalBlocker blocker(slider); slider->setValue(positionFor(value)); });
-    layout->addWidget(slider, 1); layout->addWidget(field); return container;
-}
-
-// Up and Down step a panel's number field by its last digit, Shift for ten, within the slider's range (mac f7ae463).
-// Qt steps with the arrows already; it takes Ctrl for ten, the Mac Shift.
-class ShiftStepFilter final : public QObject {
-public:
-    using QObject::QObject;
-    bool eventFilter(QObject *watched, QEvent *event) override
-    {
-        if (event->type() != QEvent::KeyPress) return false;
-        auto *key = static_cast<QKeyEvent *>(event);
-        auto *box = qobject_cast<QAbstractSpinBox *>(watched);
-        // Installed on the application, it sees the key on the box's own line edit first.
-        if (!box && watched && qobject_cast<QLineEdit *>(watched)) box = qobject_cast<QAbstractSpinBox *>(watched->parent());
-        if (!box || key->modifiers() != Qt::ShiftModifier || (key->key() != Qt::Key_Up && key->key() != Qt::Key_Down)) return false;
-        box->stepBy(key->key() == Qt::Key_Up ? 10 : -10);
-        return true;
-    }
-};
-ShiftStepFilter *shiftStepFilter()
-{
-    static ShiftStepFilter *filter = new ShiftStepFilter(qApp);
-    return filter;
-}
-void stepsWithShift(QAbstractSpinBox *box)
-{
-    box->installEventFilter(shiftStepFilter());
-}
-
-// What Up and Down add in a field over a range: 1, unless that would cross a narrow range in a few presses (Gamma, an
-// offset), then a tenth or a hundredth (mac 675efd1 ArrowStep), and never finer than the field shows.
-double arrowStep(const QDoubleSpinBox *field)
-{
-    const double span = field->maximum() - field->minimum();
-    const double step = span >= 10 ? 1 : span > 1 ? .1 : .01;
-    return std::max(step, field->decimals() > 0 ? std::pow(10.0, -field->decimals()) : 1.0);
-}
-
-ScrubLabel *addScrubRow(QFormLayout *form, const QString &text, QDoubleSpinBox *field, bool logarithmic = false, bool includeSlider = true)
-{
-    stepsWithShift(field);
-    const double sens = field->decimals() > 0 ? std::pow(10.0, -field->decimals()) : 1.0;
-    const double stepVal = sens;
-    // Up and Down step it by 1, or less where the range is narrow, Shift by ten of those (mac 675efd1); a drag on the
-    // label still moves it by its last digit.
-    field->setSingleStep(arrowStep(field));
-    auto *label = new ScrubLabel(text, field, sens, stepVal, form->parentWidget());
-    if (!field->objectName().isEmpty()) {
-        label->setObjectName(field->objectName() + QStringLiteral("Label"));
-    }
-    if (includeSlider) {
-        form->addRow(label, sliderField(field, logarithmic));
-    } else {
-        form->addRow(label, field);
-    }
-    return label;
-}
-
-ScrubLabel *addScrubRow(QFormLayout *form, const QString &text, QSpinBox *field, bool includeSlider = true)
-{
-    stepsWithShift(field);
-    auto *label = new ScrubLabel(text, field, 1.0, 1.0, form->parentWidget());
-    if (!field->objectName().isEmpty()) {
-        label->setObjectName(field->objectName() + QStringLiteral("Label"));
-    }
-    if (includeSlider) {
-        form->addRow(label, sliderField(field));
-    } else {
-        form->addRow(label, field);
-    }
-    return label;
 }
 
 class HueSpectrumWidget final : public QWidget {
@@ -1256,28 +1093,96 @@ void restoreLayer(Document *doc, EditorSession &session, const QUuid &target, co
     session.rollbackLayer(target, original);
 }
 
-void MainWindow::previewFilter(QWidget *dialog, const QUuid &target, const Layer &original, std::function<bool(EditorSession &)> apply)
+Layer MainWindow::previewSource(const Layer &original, int limit)
+{
+    const QSize size = original.image.size();
+    const int longest = std::max(size.width(), size.height());
+    if (limit <= 0 || longest <= limit) return original;
+    if (previewCopy_.first != original.image.cacheKey() || std::max(previewCopy_.second.image.width(), previewCopy_.second.image.height()) != limit) {
+        const double factor = double(limit) / longest;
+        const QSize small(std::max(1, int(size.width() * factor)), std::max(1, int(size.height() * factor)));
+        // An HDR layer previews from its HDR pixels, as OK makes it; a 16-bit one from 8 bits, which is all the screen shows.
+        const bool hdr = DeepImage::isHDR(original.image);
+        const QImage source = hdr ? DeepImage::floating(original.image) : original.image;
+        Layer copy;
+        copy.image = source.scaled(small, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+        copy.image = hdr ? copy.image.convertToFormat(QImage::Format_RGBA16FPx4_Premultiplied) : DeepImage::dithered(copy.image);
+        copy.image.setColorSpace(original.image.colorSpace());
+        previewCopy_ = {original.image.cacheKey(), copy};
+    }
+    Layer reduced = original;
+    if (previewCopy_.second.image.isNull()) return original;
+    reduced.image = previewCopy_.second.image;
+    return reduced;
+}
+
+MainWindow::FilterPreviewResult MainWindow::renderFilter(const FilterPreviewRequest &request)
+{
+    EditorSession session;
+    session.setDocument(request.snapshot);
+    const bool reduced = request.fullSize.isValid();
+    const auto find = [&]() -> Layer & { return *std::find_if(request.snapshot->layers.begin(), request.snapshot->layers.end(), [&](const Layer &l) { return l.id == request.target; }); };
+    const QSize before = find().image.size();
+    if (reduced) session.setFilterScale(double(before.width()) / request.fullSize.width());
+    FilterPreviewResult result;
+    // Nothing changed: the layer as it is, not its smaller copy.
+    if (!request.apply(session)) { result.layer = request.original; return result; }
+    result.layer = find();
+    result.lastFilter = session.lastFilterAction();
+    // Effects are measured in the layer's pixels, of which there are fewer here.
+    if (reduced && result.layer.effects) result.layer.effects = result.layer.effects->scaled(double(before.width()) / request.fullSize.width());
+    return result;
+}
+
+void MainWindow::previewFilter(QWidget *dialog, const QUuid &target, const Layer &original, std::function<bool(EditorSession &)> apply, int limit)
 {
     const quint64 generation = ++filterPreviewRequested_;
-    const bool final = !dialog || !dialog->isVisible();
-    const bool large = qint64(original.image.width()) * original.image.height() >= 262144 && !qEnvironmentVariableIsSet("COMPOSITOR_SYNC_PREVIEWS");
+    // A panel asks for its first preview before it's shown, and once more after it has closed, with OK (runFloatingDialog
+    // marks it open, then closed).
+    const QVariant open = dialog ? dialog->property("compositorFloatingEditor") : QVariant(false);
+    const bool final = open.isValid() && !open.toBool();
+    // A blank layer is filled over the canvas (Vignette).
+    const QSize pixels = original.image.isNull() ? document_->canvasSize : original.image.size();
+    const bool large = qint64(pixels.width()) * pixels.height() >= 262144 && !qEnvironmentVariableIsSet("COMPOSITOR_SYNC_PREVIEWS");
+    const auto request = [&](const Layer &source) {
+        auto snapshot = std::make_shared<Document>(*document_);
+        for (Layer &layer : snapshot->layers) if (layer.id == target) layer = source;
+        snapshot->activeLayerId = target;
+        const QSize full = source.image.size() == original.image.size() ? QSize() : original.image.size();
+        return FilterPreviewRequest{dialog, target, std::move(snapshot), std::move(apply), generation, filterRestoreEpoch, full, original};
+    };
     if (final || !large) {
-        // The dialog closed (or the layer is small): render here. A completed asynchronous preview of the same request
-        // that is still on the layer is the result already.
-        const bool shown = final && generation == filterPreviewApplied_ + 1 && !filterPreviewRunning_ && !filterPreviewPending_ && filterPreviewAppliedEpoch_ == filterRestoreEpoch && filterPreviewApplied_ > 0;
+        // The dialog closed (or the layer is small). A completed asynchronous preview of the same request that is still on
+        // the layer, made from all its pixels, is the result already.
+        const bool shown = final && generation == filterPreviewApplied_ + 1 && !filterPreviewRunning_ && !filterPreviewPending_ && filterPreviewAppliedEpoch_ == filterRestoreEpoch && filterPreviewApplied_ > 0 && !filterPreviewAppliedReduced_;
         filterPreviewPending_.reset();
         filterPreviewRunning_.reset(); // A running job's result is now stale.
+        if (final) previewCopy_ = {};
         if (shown) { filterPreviewApplied_ = generation; return; }
-        session_.rollbackLayer(target, original);
-        apply(session_);
+        if (final && large) {
+            // On a worker, the window still drawing: the preview stays up until the result replaces it (mac commitFilter).
+            const bool blocked = canvas_->editorInteractionBlocked();
+            canvas_->setEditorInteractionBlocked(true);
+            QApplication::setOverrideCursor(Qt::BusyCursor);
+            QFutureWatcher<FilterPreviewResult> watcher;
+            QEventLoop wait;
+            connect(&watcher, &QFutureWatcherBase::finished, &wait, &QEventLoop::quit);
+            watcher.setFuture(QtConcurrent::run([job = request(original)] { return renderFilter(job); }));
+            if (!watcher.isFinished()) wait.exec(QEventLoop::ExcludeUserInputEvents);
+            QApplication::restoreOverrideCursor();
+            canvas_->setEditorInteractionBlocked(blocked);
+            const FilterPreviewResult result = watcher.result();
+            session_.adoptPreviewedLayer(target, result.layer, result.lastFilter);
+        } else {
+            session_.rollbackLayer(target, original);
+            apply(session_);
+        }
         filterPreviewApplied_ = generation;
         filterPreviewAppliedEpoch_ = filterRestoreEpoch;
+        filterPreviewAppliedReduced_ = false;
         return;
     }
-    auto snapshot = std::make_shared<Document>(*document_);
-    for (Layer &layer : snapshot->layers) if (layer.id == target) layer = original;
-    snapshot->activeLayerId = target;
-    filterPreviewPending_ = FilterPreviewRequest{dialog, target, std::move(snapshot), std::move(apply), generation};
+    filterPreviewPending_ = request(previewSource(original, limit));
     if (!filterPreviewRunning_) startFilterPreview();
 }
 
@@ -1289,12 +1194,15 @@ void MainWindow::startFilterPreview()
         connect(filterPreviewWatcher_, &QFutureWatcherBase::finished, this, [this] {
             const auto finished = std::move(filterPreviewRunning_);
             filterPreviewRunning_.reset();
-            // Only the newest request reaches the document, and only while its dialog is still open.
-            if (finished && finished->generation == filterPreviewRequested_ && finished->dialog && finished->dialog->isVisible()) {
+            // Changes that arrived while it rendered don't hold this one back: it shows until the newest replaces it, so
+            // dragging a slider keeps the canvas moving (mac renderFilterPreview). Only while its dialog is still open, and
+            // not once the layer was put back (Preview turned off while it rendered).
+            if (finished && finished->epoch == filterRestoreEpoch && finished->dialog && finished->dialog->isVisible()) {
                 const FilterPreviewResult result = filterPreviewWatcher_->result();
                 session_.adoptPreviewedLayer(finished->target, result.layer, result.lastFilter);
                 filterPreviewApplied_ = finished->generation;
                 filterPreviewAppliedEpoch_ = filterRestoreEpoch;
+                filterPreviewAppliedReduced_ = finished->fullSize.isValid();
                 canvas_->invalidateDocument();
             }
             startFilterPreview();
@@ -1302,16 +1210,7 @@ void MainWindow::startFilterPreview()
     }
     filterPreviewRunning_ = std::move(filterPreviewPending_);
     filterPreviewPending_.reset();
-    const auto request = *filterPreviewRunning_;
-    filterPreviewWatcher_->setFuture(QtConcurrent::run([request] {
-        EditorSession session;
-        session.setDocument(request.snapshot);
-        request.apply(session);
-        FilterPreviewResult result;
-        for (const Layer &layer : request.snapshot->layers) if (layer.id == request.target) result.layer = layer;
-        result.lastFilter = session.lastFilterAction();
-        return result;
-    }));
+    filterPreviewWatcher_->setFuture(QtConcurrent::run([request = *filterPreviewRunning_] { return renderFilter(request); }));
 }
 
 void MainWindow::setMessageDialogHook(std::function<std::optional<QMessageBox::StandardButton>(const QString &title, const QString &text)> hook)
@@ -1320,6 +1219,7 @@ void MainWindow::setMessageDialogHook(std::function<std::optional<QMessageBox::S
 }
 
 
+void MainWindow::restoreFilterLayer(const QUuid &id, const Layer &original) { restoreLayer(document_.get(), session_, id, original); }
 int MainWindow::runPortDialog(QDialog &dialog) { return runFloatingDialog(dialog); }
 
 int MainWindow::runSamplingPicker(ColorPickerDialog &picker)
@@ -1488,13 +1388,13 @@ MainWindow::MainWindow(QWidget *parent)
     auto *textFont = new SearchFontCombo(transformBar); textFont->editor = [this] { return inlineTextEditor(); }; textFont->setObjectName(QStringLiteral("textFont")); textFont->setFixedWidth(170); textFont->setEditable(true); textFont->setInsertPolicy(QComboBox::NoInsert); textFont->setMaxVisibleItems(16); textFont->setToolTip(tr("Type to search or open the font list")); textFont->setVisible(false);
     if (textFont->completer()) { textFont->completer()->setCaseSensitivity(Qt::CaseInsensitive); textFont->completer()->setCompletionMode(QCompleter::PopupCompletion); }
     if (textFont->lineEdit()) { textFont->lineEdit()->setPlaceholderText(tr("Search fonts")); textFont->lineEdit()->setClearButtonEnabled(false); }
-    textSizeField_ = new QSpinBox(transformBar); textSizeField_->setObjectName(QStringLiteral("textSize")); textSizeField_->setRange(1, 2000); textSizeField_->setValue(48); textSizeField_->setSuffix(tr(" px")); textSizeField_->setFixedWidth(88); textSizeField_->setVisible(false);
+    textSizeField_ = new PlainNumberBox(transformBar); textSizeField_->setDecimals(3); textSizeField_->setObjectName(QStringLiteral("textSize")); textSizeField_->setRange(1, 2000); textSizeField_->setValue(48); textSizeField_->setSuffix(tr(" px")); textSizeField_->setFixedWidth(88); textSizeField_->setVisible(false);
     textSizeLabel_ = new ScrubLabel(tr("Size"), textSizeField_, 1.0, 1.0, transformBar); textSizeLabel_->setObjectName(QStringLiteral("textSizeLabel")); textSizeLabel_->setVisible(false); textSizeLabel_->setToolTip(tr("Font Size"));
     auto *textSize = textSizeField_;
     textTrackingField_ = new QDoubleSpinBox(transformBar); textTrackingField_->setObjectName(QStringLiteral("textTracking")); textTrackingField_->setRange(-100.0, 1000.0); textTrackingField_->setValue(0.0); textTrackingField_->setDecimals(1); textTrackingField_->setSuffix(tr(" px")); textTrackingField_->setFixedWidth(88); textTrackingField_->setKeyboardTracking(false); textTrackingField_->setVisible(false);
     textTrackingLabel_ = new ScrubLabel(tr("Tracking"), textTrackingField_, 1.0, 1.0, transformBar); textTrackingLabel_->setObjectName(QStringLiteral("textTrackingLabel")); textTrackingLabel_->setVisible(false); textTrackingLabel_->setToolTip(tr("Tracking / Letter Spacing"));
     auto *textTracking = textTrackingField_;
-    textLeadingField_ = new QDoubleSpinBox(transformBar); textLeadingField_->setObjectName(QStringLiteral("textLeading")); textLeadingField_->setRange(0.0, 1000.0); textLeadingField_->setValue(0.0); textLeadingField_->setDecimals(1); textLeadingField_->setSuffix(tr(" px")); textLeadingField_->setFixedWidth(88); textLeadingField_->setKeyboardTracking(false); textLeadingField_->setVisible(false);
+    textLeadingField_ = new QDoubleSpinBox(transformBar); textLeadingField_->setObjectName(QStringLiteral("textLeading")); textLeadingField_->setRange(0.0, 5000.0); textLeadingField_->setValue(0.0); textLeadingField_->setDecimals(1); textLeadingField_->setSuffix(tr(" px")); textLeadingField_->setFixedWidth(88); textLeadingField_->setKeyboardTracking(false); textLeadingField_->setVisible(false);
     textLeadingLabel_ = new ScrubLabel(tr("Leading"), textLeadingField_, 1.0, 1.0, transformBar); textLeadingLabel_->setObjectName(QStringLiteral("textLeadingLabel")); textLeadingLabel_->setVisible(false); textLeadingLabel_->setToolTip(tr("Leading / Line Spacing"));
     auto *textLeading = textLeadingField_;
     auto *textBold = new QToolButton(); textBold->setObjectName(QStringLiteral("textBold")); textBold->setText(tr("B")); textBold->setCheckable(true); textBold->setToolTip(tr("Bold")); textBold->setFixedSize(32, 28);
@@ -1534,6 +1434,7 @@ MainWindow::MainWindow(QWidget *parent)
     cropRatio->setToolTip(tr("Ratio"));
     cropRatio->addItem(tr("Free"), QStringLiteral("Free"));
     cropRatio->addItem(tr("Canvas"), QStringLiteral("Canvas"));
+    cropRatio->addItem(tr("Perspective"), QStringLiteral("Perspective"));
     cropRatio->insertSeparator(cropRatio->count());
     cropRatio->addItem(QStringLiteral("1:1"), QStringLiteral("1:1"));
     cropRatio->insertSeparator(cropRatio->count());
@@ -1543,6 +1444,15 @@ MainWindow::MainWindow(QWidget *parent)
     cropRatio->insertSeparator(cropRatio->count());
     cropRatio->addItem(tr("Custom…"), QStringLiteral("Custom"));
     cropRatio->setVisible(false);
+    // The size the crop will have, while there is one.
+    auto *cropSize = new QLabel(transformBar); cropSize->setObjectName(QStringLiteral("cropSize")); cropSize->hide();
+    const auto showCropSize = [this, cropSize] {
+        std::optional<QSize> size;
+        if (canvas_->cropCorners()) size = PerspectiveCrop::size(*canvas_->cropCorners());
+        else if (const auto rect = canvas_->cropRect()) size = QSize(qRound(rect->width()), qRound(rect->height()));
+        cropSize->setVisible(size && canvas_->tool() == CanvasWidget::Tool::Crop);
+        if (size) cropSize->setText(tr("%1 × %2 px").arg(size->width()).arg(size->height()));
+    };
     auto *marqueeKind = new SegmentedControl({tr("Rectangle"), tr("Ellipse")}, transformBar); marqueeKind->setVisible(false);
     auto *lassoKind = new SegmentedControl({tr("Freehand"), tr("Polygonal")}, transformBar); lassoKind->setVisible(false);
     auto *selectionMode = new SegmentedControl(transformBar);
@@ -1672,6 +1582,19 @@ MainWindow::MainWindow(QWidget *parent)
     auto *flipGroup = new SegmentedGroup(transformBar);
     flipGroup->addButton(flipH);
     flipGroup->addButton(flipV);
+    auto *warpGroup = new SegmentedGroup(transformBar);
+    warpButton_ = new QPushButton; warpButton_->setObjectName(QStringLiteral("warpTransform")); warpButton_->setIcon(editorIcon(56)); warpButton_->setIconSize(QSize(20, 20));
+    warpButton_->setToolTip(tr("Warp a single image layer with a mesh")); warpButton_->setAccessibleName(tr("Warp"));
+    warpGroup->addButton(warpButton_);
+    auto *warpResetGroup = new SegmentedGroup(transformBar);
+    auto *warpReset = new QPushButton; warpReset->setObjectName(QStringLiteral("warpReset")); warpReset->setIcon(editorIcon(57)); warpReset->setIconSize(QSize(16, 16));
+    warpReset->setToolTip(tr("Reset Warp")); warpReset->setAccessibleName(tr("Reset Warp"));
+    warpResetGroup->addButton(warpReset);
+    auto *warpHint = new QLabel(tr("Drag squares to reshape or circles to bend edges. Alt-click a square to pin or release it."), transformBar);
+    warpHint->setObjectName(QStringLiteral("warpHint")); warpHint->setForegroundRole(QPalette::PlaceholderText);
+    warpResetGroup->hide(); warpHint->hide();
+    connect(warpButton_, &QPushButton::clicked, this, [this] { canvas_->setFocus(); canvas_->beginWarp(); });
+    connect(warpReset, &QPushButton::clicked, this, [this] { canvas_->resetWarp(); canvas_->setFocus(); });
     transformCancel_ = new QPushButton(tr("Cancel"), transformBar); transformCancel_->setObjectName(QStringLiteral("transformCancel")); transformCancel_->setEnabled(false);
     transformApply_ = new QPushButton(tr("Apply"), transformBar); transformApply_->setObjectName(QStringLiteral("primaryButton")); transformApply_->setEnabled(false);
     transformLayout->addGroup({transformTitle});
@@ -1679,9 +1602,10 @@ MainWindow::MainWindow(QWidget *parent)
     transformLayout->addGroup({xLabel_, xField_, yLabel_, yField_});
     transformLayout->addGroup({widthLabel_, widthField_, link, heightLabel_, heightField_});
     transformLayout->addGroup({scaleField_, rotationLabel_, rotationField_});
-    transformLayout->addGroup({flipGroup, alignButton_});
+    transformLayout->addGroup({flipGroup, alignButton_, warpGroup});
+    transformLayout->addGroup({warpResetGroup, warpHint});
     transformLayout->addGroup({sampling_});
-    transformLayout->addGroup({brushMode, brushKind, smearMode, healingMode, cropRatio});
+    transformLayout->addGroup({brushMode, brushKind, smearMode, healingMode, cropRatio, cropSize});
     transformLayout->addGroup({shapeKind});
     transformLayout->addGroup({shapeFillLabel_, shapeFillSwatch_, shapeStrokeLabel_, shapeStrokeSwatch_, shapeStrokeWidthLabel_, shapeStrokeWidthField_});
     transformLayout->addGroup({shapeRadiusLabel_, shapeRadiusField_, smoothCorners, shapeLineWidthLabel_, shapeLineWidthField_, lineStyle, lineCap});
@@ -1841,6 +1765,8 @@ MainWindow::MainWindow(QWidget *parent)
 
     canvas_ = new CanvasWidget(workspace);
     canvas_->setEditorSession(&session_);
+    connect(canvas_, &CanvasWidget::pendingCropChanged, this, showCropSize);
+    connect(canvas_, &CanvasWidget::toolChanged, this, showCropSize);
     // The pen-pressure toggles, Hardness and Anti-alias are the Airbrush's: the Pen and Pencil have edges, and ways
     // of taking a pen's pressure, of their own (mac BrushControls).
     const auto refreshPen = [this, pressureSize, pressureOpacity, brushKind, brushAntialias] {
@@ -2019,6 +1945,7 @@ MainWindow::MainWindow(QWidget *parent)
                 }
                 cropRatio->setCurrentIndex(at);
                 *chosenRatio = at;
+                canvas_->setCropPerspective(false); updateToolHint();
                 canvas_->setCropRatio(*DocumentLimits::cropRatioFromText(typed));
             } else {
                 cropRatio->setCurrentIndex(*chosenRatio);
@@ -2026,7 +1953,9 @@ MainWindow::MainWindow(QWidget *parent)
             return;
         }
         *chosenRatio = index;
-        if (choice == QStringLiteral("Free")) canvas_->setCropRatio(0);
+        canvas_->setCropPerspective(choice == QStringLiteral("Perspective"));
+        updateToolHint();
+        if (choice == QStringLiteral("Free") || choice == QStringLiteral("Perspective")) canvas_->setCropRatio(0);
         else if (choice == QStringLiteral("Canvas")) canvas_->setCropRatio(document_ ? double(document_->canvasSize.width()) / document_->canvasSize.height() : 0);
         else if (const auto ratio = DocumentLimits::cropRatioFromText(choice)) canvas_->setCropRatio(*ratio);
     });
@@ -2036,10 +1965,17 @@ MainWindow::MainWindow(QWidget *parent)
                                                 heightLabel_, heightField_,
                                                 scaleField_, rotationLabel_, rotationField_,
                                                 sampling_, flipGroup};
+    updateMoveBar_ = [this, moveControls, warpGroup, warpResetGroup, warpHint] {
+        const bool move = canvas_->tool() == CanvasWidget::Tool::Move, warping = canvas_->warp().has_value();
+        for (QWidget *control : moveControls) control->setVisible(move && !warping);
+        warpGroup->setVisible(move && !warping);
+        warpResetGroup->setVisible(move && warping); warpHint->setVisible(move && warping);
+    };
+    connect(canvas_, &CanvasWidget::warpChanged, this, [this] { updateMoveBar_(); updateCommandStates(); });
     connect(canvas_, &CanvasWidget::toolChanged, this, [this, transformTitle, cropRatio, smearMode, cloneAligned, cloneSample,
             healingMode, brushMode, shapeKind, shapeRadius, shapeLineWidth, textFont, textSize, textTracking, textLeading, textStyleGroup, textAlignment, textCancel, textDone, gradientShape, gradientStyle, gradientReverse, marqueeKind, lassoKind,
             selectionMode, selectionAntialias, wandModeControl, wandTolerance, wandSampleSize, wandSample, wandContiguous, objectEdgeOffset, objectSmoothEdges, selectionModifyGroup,
-            selectionAmount, moveControls, toolButtons](CanvasWidget::Tool tool) {
+            selectionAmount, toolButtons](CanvasWidget::Tool tool) {
         // The color picker borrows the Eyedropper to sample the canvas; text being edited stays open for it to color.
         if (tool != CanvasWidget::Tool::Text && !(tool == CanvasWidget::Tool::Eyedropper && colorPicker_))
             if (auto *editor = inlineTextEditor()) editor->finish(true);
@@ -2048,7 +1984,7 @@ MainWindow::MainWindow(QWidget *parent)
             || tool == CanvasWidget::Tool::Clone || tool == CanvasWidget::Tool::Blur;
         const bool move = tool == CanvasWidget::Tool::Move;
         const bool selection = tool == CanvasWidget::Tool::Marquee || tool == CanvasWidget::Tool::Lasso || tool == CanvasWidget::Tool::Wand;
-        for (QWidget *control : moveControls) control->setVisible(move);
+        updateMoveBar_();
         brushSizeLabel_->setVisible(brush); brushSizeField_->setVisible(brush);
         const bool shapedTip = (tool == CanvasWidget::Tool::Brush || tool == CanvasWidget::Tool::Eraser)
             && session_.brushKind != EditorSession::BrushKind::Airbrush;
@@ -2075,6 +2011,7 @@ MainWindow::MainWindow(QWidget *parent)
         if (tool == CanvasWidget::Tool::Crop && !canvas_->cropRect().has_value()) {
             const QSignalBlocker blocker(cropRatio);
             cropRatio->setCurrentIndex(0);
+            canvas_->setCropPerspective(false);
             canvas_->setCropRatio(0);
         }
         smearMode->setVisible(tool == CanvasWidget::Tool::Blur);
@@ -2365,8 +2302,12 @@ MainWindow::MainWindow(QWidget *parent)
     layerOpacityLabel_ = new ScrubLabel(tr("Opacity"), opacitySlider_, 1.0, 1.0, appearance);
     layerOpacityLabel_->setObjectName(QStringLiteral("layerOpacityLabel"));
     layerOpacityLabel_->setToolTip(tr("Layer Opacity"));
-    auto *opacityValue = new QLabel(QStringLiteral("100  %"), appearance); opacityValue->setMinimumWidth(43); opacityValue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
-    opacityRow->addWidget(layerOpacityLabel_); opacityRow->addWidget(opacitySlider_, 1); opacityRow->addWidget(opacityValue); appearanceLayout->addLayout(opacityRow);
+    // Typed values apply on Return, Escape or a click elsewhere, which hand the keys back to the canvas; Up and Down step
+    // by one percent, or ten with Shift (mac LayerAppearanceControls).
+    layerOpacityField_ = new QSpinBox(appearance); layerOpacityField_->setObjectName(QStringLiteral("layerOpacityValue")); layerOpacityField_->setAccessibleName(tr("Opacity percent"));
+    layerOpacityField_->setRange(0, 100); layerOpacityField_->setValue(100); layerOpacityField_->setSuffix(QStringLiteral(" %")); layerOpacityField_->setButtonSymbols(QAbstractSpinBox::NoButtons);
+    layerOpacityField_->setKeyboardTracking(false); layerOpacityField_->setFixedWidth(54); layerOpacityField_->installEventFilter(this);
+    opacityRow->addWidget(layerOpacityLabel_); opacityRow->addWidget(opacitySlider_, 1); opacityRow->addWidget(layerOpacityField_); appearanceLayout->addLayout(opacityRow);
     inspectorLayout->addWidget(appearance);
     layerView_ = new QListView(inspector);
     layerView_->setObjectName(QStringLiteral("layerList"));
@@ -2645,8 +2586,9 @@ MainWindow::MainWindow(QWidget *parent)
             menu.exec(layerView_->viewport()->mapToGlobal(pos));
         }
     });
-    connect(opacitySlider_, &QSlider::valueChanged, this, [this, opacityValue](int value) {
-        opacityValue->setText(QStringLiteral("%1  %").arg(value));
+    connect(layerOpacityField_, &QSpinBox::valueChanged, opacitySlider_, &QSlider::setValue);
+    connect(opacitySlider_, &QSlider::valueChanged, this, [this](int value) {
+        { const QSignalBlocker blocker(layerOpacityField_); layerOpacityField_->setValue(value); }
         if (!document_ || !document_->activeLayerId || opacitySlider_->signalsBlocked()) return;
         session_.setLayerOpacity(*document_->activeLayerId, value / 100.0);
         canvas_->invalidateDocument();
@@ -2678,7 +2620,7 @@ MainWindow::MainWindow(QWidget *parent)
         canvas_->setBlendModePreview(document_->activeLayerId, BlendMode(value));
     });
     const auto changeTransform = [this, link] {
-        if (!document_ || !document_->activeLayerId) return;
+        if (!document_ || !document_->activeLayerId || transformFieldValues() == shownTransformFields_) return;
         const bool isWidth = (sender() == widthField_ || sender() == widthLabel_);
         const bool isHeight = (sender() == heightField_ || sender() == heightLabel_);
         if (link->isChecked() && (isWidth || isHeight)) {
@@ -2697,9 +2639,12 @@ MainWindow::MainWindow(QWidget *parent)
             }
         }
         beginPersistentTransform(session_.isMaskSelected() ? QStringLiteral("Transform Layer Mask") : QStringLiteral("Transform Layer"));
+        const std::array<double, 5> typed = transformFieldValues(), shown = shownTransformFields_;
+        const auto value = [&](size_t field, double exact) { return typed[field] == shown[field] ? exact : typed[field]; };
         if (session_.selectedLayerIds().size() > 1 || (session_.activeLayer() && session_.activeLayer()->group)) {
-            session_.transformSelectedLayers(QRectF(xField_->value(), yField_->value(),
-                                                     std::max(1.0, widthField_->value()), std::max(1.0, heightField_->value())),
+            const QRectF exact = session_.selectedLayersBounds();
+            session_.transformSelectedLayers(QRectF(value(0, exact.x()), value(1, exact.y()),
+                                                     std::max(1.0, value(2, exact.width())), std::max(1.0, value(3, exact.height()))),
                                              rotationField_->value());
             updateInspector(); canvas_->invalidateDocument(); refreshTitle(); return;
         }
@@ -2708,14 +2653,15 @@ MainWindow::MainWindow(QWidget *parent)
             if (layer.id != *document_->activeLayerId) continue;
             const LayerTransform old=layer.transform;const std::optional<LayerTransform> oldMask=layer.maskPlacement;
             const bool maskTarget=session_.isMaskSelected()&&!layer.maskLinked;if(maskTarget&&!layer.maskPlacement)layer.maskPlacement=layer.transform;LayerTransform &edited=maskTarget?*layer.maskPlacement:layer.transform;
-            edited.origin = QPointF(xField_->value(), yField_->value());
-            edited.size = QSizeF(std::max(1.0, widthField_->value()), std::max(1.0, heightField_->value()));
-            edited.rotation = rotationField_->value();
+            edited.origin = QPointF(value(0, edited.origin.x()), value(1, edited.origin.y()));
+            edited.size = QSizeF(std::max(1.0, value(2, edited.size.width())), std::max(1.0, value(3, edited.size.height())));
+            edited.rotation = value(4, edited.rotation);
             if(!maskTarget&&!layer.mask.isNull()&&layer.mask.size()!=QSize(1,1)){if(layer.maskLinked){if(oldMask)layer.maskPlacement=oldMask->following(old,layer.transform);else layer.maskPlacement.reset();}else layer.maskPlacement=oldMask.value_or(old);}
             break;
         }
         session_.redrawSelectedShapes();
         session_.endEdit();
+        shownTransformFields_ = typed;
         canvas_->invalidateDocument();
         refreshTitle();
     };
@@ -2745,7 +2691,8 @@ MainWindow::MainWindow(QWidget *parent)
     heightLabel_->setOnStart(startTransformScrub);
     rotationLabel_->setOnStart(startTransformScrub);
     connect(scaleField_, &QDoubleSpinBox::editingFinished, this, [this] {
-        Layer *layer = session_.activeLayer(); if (!layer || session_.selectedLayerIds().size() > 1) return;
+        // Passing through it changes nothing, or a stretched layer would lose its proportions.
+        Layer *layer = session_.activeLayer(); if (!layer || session_.selectedLayerIds().size() > 1 || scaleField_->value() == shownScale_) return;
         const bool maskTarget = session_.isMaskSelected() && !layer->maskLinked;
         beginPersistentTransform(maskTarget ? QStringLiteral("Transform Layer Mask") : QStringLiteral("Scale Layer"));
         const QSize pixels = maskTarget ? layer->mask.size().expandedTo(QSize(1, 1))
@@ -2805,7 +2752,7 @@ MainWindow::MainWindow(QWidget *parent)
     connect(canvas_, &CanvasWidget::duplicateLayerForTransformRequested, this, [this] { session_.duplicateActiveLayer(); syncDocumentViews(); });
     // Return in a transform field or the Type bar's Size applies the value and hands the keys back, to the text being
     // edited or the canvas, rather than leaving the field editing (mac 6120b8e, b9d92e4).
-    for (QAbstractSpinBox *box : std::initializer_list<QAbstractSpinBox *>{xField_, yField_, widthField_, heightField_, scaleField_, rotationField_, textSizeField_}) {
+    for (QAbstractSpinBox *box : std::initializer_list<QAbstractSpinBox *>{xField_, yField_, widthField_, heightField_, scaleField_, rotationField_, textSizeField_, layerOpacityField_}) {
         if (!box) continue;
         if (auto *line = box->findChild<QLineEdit *>()) connect(line, &QLineEdit::returnPressed, this, [this] {
             if (auto *editor = inlineTextEditor(); editor && editor->isVisible()) editor->setFocus(); else canvas_->setFocus();
@@ -2818,6 +2765,10 @@ MainWindow::MainWindow(QWidget *parent)
         if (points.size() != 4) return;
         const std::array<QPointF, 4> corners{points[0], points[1], points[2], points[3]};
         if (session_.distortSelectedLayers(corners, maskOnly)) syncDocumentViews(); else canvas_->update();
+    });
+    connect(canvas_, &CanvasWidget::layerWarpRequested, this, [this](const WarpMesh &mesh) {
+        if (session_.warpActiveLayer(mesh)) syncDocumentViews();
+        else showMessage(this, tr("Warp"), tr("The warped layer would be too large. Bend it less, then try again."));
     });
     connect(canvas_, &CanvasWidget::floatingTransformCommitRequested, this, [this] { if (session_.commitSelectionTransform()) syncDocumentViews(); });
     connect(canvas_, &CanvasWidget::floatingTransformCancelRequested, this, [this] { if (session_.cancelSelectionTransform()) syncDocumentViews(); });
@@ -2857,6 +2808,11 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(canvas_, &CanvasWidget::cropRequested, this, [this](const QRect &rect) {
         if (session_.crop(rect)) { syncDocumentViews(); canvas_->fitCanvas(); }
+    });
+    connect(canvas_, &CanvasWidget::perspectiveCropRequested, this, [this](const PerspectiveCrop::Corners &corners) {
+        QString error;
+        if (session_.perspectiveCrop(corners, &error)) { syncDocumentViews(); canvas_->fitCanvas(); }
+        else showMessage(this, tr("Couldn’t Crop"), error);
     });
     connect(canvas_, &CanvasWidget::zoomChanged, this, [this](double z) {
         session_.setViewportZoom(z);
@@ -2943,9 +2899,7 @@ MainWindow::MainWindow(QWidget *parent)
         // part of the face's name).
         QFont font = textFontForFace(editor->fallbackFace.isEmpty() ? textFont->currentFont().family() : editor->fallbackFace,
                                      std::max(1.0, textSize->value() * canvas_->zoom()));
-        if (editor->tracking != 0.0) {
-            font.setLetterSpacing(QFont::AbsoluteSpacing, editor->tracking * canvas_->zoom());
-        }
+        setTextTracking(font, editor->tracking * canvas_->zoom());
         const QTextCursor originalCursor = editor->textCursor();
         layoutTextDocument(*editor->document(), font, textAlignment->currentIndex(), editor->areaText,
                            textLineHeight(editor->fontSize, editor->leading) * canvas_->zoom());
@@ -2964,7 +2918,7 @@ MainWindow::MainWindow(QWidget *parent)
     });
     connect(textFont, QOverload<int>::of(&QComboBox::activated), this, [this](int) { if (auto *editor = inlineTextEditor()) editor->setFocus(Qt::OtherFocusReason); });
     installFontMenuPreviews(textFont, [this] { return inlineTextEditor(); });
-    connect(textSize, &QSpinBox::valueChanged, this, [applyInlineTextFormat](int) { applyInlineTextFormat(); });
+    connect(textSize, &QDoubleSpinBox::valueChanged, this, [applyInlineTextFormat](double) { applyInlineTextFormat(); });
     connect(textTracking, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [applyInlineTextFormat](double) { applyInlineTextFormat(); });
     connect(textLeading, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [applyInlineTextFormat](double) { applyInlineTextFormat(); });
     // Bold and Italic change the face of the selected letters (all the text when nothing is selected): a face's name
@@ -3020,7 +2974,7 @@ MainWindow::MainWindow(QWidget *parent)
                 const bool fixedBox = areaText || editor->wasResized();
                 // The letters carry their own colors and faces; the controls own size, alignment and spacing.
                 TextStyle edited = style;
-                if (qRound(style.fontSize) != textSize->value() || layerId == std::nullopt) edited.fontSize = textSize->value();
+                if (std::abs(style.fontSize - textSize->value()) > .001 || layerId == std::nullopt) edited.fontSize = textSize->value();
                 edited.alignment = textAlignment->currentIndex() == 1 ? TextAlignment::Center : textAlignment->currentIndex() == 2 ? TextAlignment::Right : TextAlignment::Left;
                 edited.tracking = editor->tracking;
                 edited.leading = editor->leading;
@@ -3084,7 +3038,7 @@ MainWindow::MainWindow(QWidget *parent)
             // A click puts the first baseline on the pointer, starting at it (as Photoshop's does): the box sits its padding
             // to the left and the first baseline's height above.
             const double lineHeight = textLineHeight(style.fontSize, style.leading);
-            const double descent = QFontMetricsF(textFontForFace(style.fontName, style.fontSize)).descent();
+            const double descent = textStyleDescent(style);
             placed.moveTopLeft(QPointF(box.left() - kTextPadding, box.top() - (kTextPadding + lineHeight - descent)));
         }
         beginInlineText(placed, style, areaText, std::nullopt);
@@ -3098,7 +3052,6 @@ MainWindow::MainWindow(QWidget *parent)
         const QSignalBlocker fontBlock(textFont), sizeBlock(textSize), trackingBlock(textTracking), leadingBlock(textLeading), boldBlock(textBold), italicBlock(textItalic), alignmentBlock(textAlignment);
         if (!it->text.has_value()) return;
         TextStyle style = *it->text;
-        const int pixelSize = qRound(style.fontSize);
         const QColor color = QColor::fromRgbF(style.red, style.green, style.blue);
         const int align = style.alignment == TextAlignment::Center ? 1 : style.alignment == TextAlignment::Right ? 2 : 0;
         const bool areaText = style.boxSize.has_value();
@@ -3108,7 +3061,7 @@ MainWindow::MainWindow(QWidget *parent)
         const double leading = style.leading;
 
         textFont->setCurrentFont(QFont(face.family));
-        textSize->setValue(pixelSize);
+        textSize->setValue(style.fontSize);
         textTracking->setValue(tracking);
         textLeading->setValue(leading);
         textBold->setChecked(bold); textItalic->setChecked(italic);
@@ -3311,7 +3264,8 @@ void MainWindow::updateToolHint()
     case CanvasWidget::Tool::Marquee: hint = tr("Drag a box · Shift adds · Alt subtracts · Shift squares it · Move inside to reposition"); break;
     case CanvasWidget::Tool::Lasso: hint = tr("Drag to draw freehand · Shift adds · Alt subtracts · Esc clears the outline"); break;
     case CanvasWidget::Tool::Wand: hint = tr("Click to select by color · Shift adds · Alt subtracts · Tab switches Wand and Object"); break;
-    case CanvasWidget::Tool::Crop: hint = tr("Drag a crop box · Alt crops from the center · Enter applies · Esc cancels"); break;
+    case CanvasWidget::Tool::Crop: if (canvas_->visibleCropCorners()) { hint = tr("Drag each corner onto the edge of something square · Drag inside to move · Enter applies · Esc cancels"); break; }
+        hint = tr("Drag a crop box · Alt crops from the center · Enter applies · Esc cancels"); break;
     case CanvasWidget::Tool::Brush: case CanvasWidget::Tool::Eraser:
         hint = tr("Drag to paint · [ ] size · Shift-[ ] hardness · 1–0 opacity · Shift-click draws a line · Alt-click picks a color"); break;
     case CanvasWidget::Tool::Healing: hint = tr("Drag over a blemish to heal it · [ ] size · Shift-click joins strokes"); break;
@@ -3534,14 +3488,6 @@ void MainWindow::createActions()
     connect(copy, &QAction::triggered, this, [this] { if (!dispatchTextEditCommand(TextEditCommand::Copy)) copyPixels(false); });
     connect(copyMerged, &QAction::triggered, this, [this] { copyPixels(true); });
     connect(paste, &QAction::triggered, this, [this] { if (!dispatchTextEditCommand(TextEditCommand::Paste)) pastePixels(); });
-    auto *keyboardShortcuts = edit->addAction(tr("Keyboard Shortcuts…"));
-    keyboardShortcuts->setObjectName(QStringLiteral("commandKeyboardShortcuts"));
-    connect(keyboardShortcuts, &QAction::triggered, this, &MainWindow::keyboardShortcutsDialog);
-    // Settings (mac 1.9.3): Appearance, MCP control, Shortcuts and Updates.
-    auto *settingsAction = edit->addAction(tr("Settings…"));
-    settingsAction->setObjectName(QStringLiteral("commandSettings"));
-    settingsAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
-    connect(settingsAction, &QAction::triggered, this, [this] { showSettings(); });
     edit->addSeparator();
     auto *duplicate = edit->addAction(tr("Duplicate Layer / Layer via Copy")); duplicate->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_J));
     auto *remove = edit->addAction(tr("Delete Layer")); remove->setShortcut(QKeySequence::Delete);
@@ -3568,6 +3514,11 @@ void MainWindow::createActions()
     edit->addAction(fillBackground);
     auto *clearPixels = edit->addAction(tr("Clear Selection Pixels"));
     connect(clearPixels, &QAction::triggered, this, [this] { if (refusePaint(session_, canvas_)) return; if (session_.clearSelectedPixels()) syncDocumentViews(); });
+    auto *contentFill = edit->addAction(tr("Content-Aware Fill…"));
+    contentFill->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
+    contentFill->setObjectName(QStringLiteral("commandContentAwareFill"));
+    contentFill->setProperty("needsCommittedText", true);
+    connect(contentFill, &QAction::triggered, this, &MainWindow::contentAwareFillDialog);
     auto *transformSelection = edit->addAction(tr("Free Transform"));
     transformSelection->setObjectName(QStringLiteral("commandTransform"));
     transformSelection->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_T));
@@ -3583,6 +3534,16 @@ void MainWindow::createActions()
         beginPersistentTransform(session_.isMaskSelected() ? QStringLiteral("Transform Layer Mask") : QStringLiteral("Transform Layer"));
         canvas_->setFocus();
     });
+
+    edit->addSeparator();
+    auto *keyboardShortcuts = edit->addAction(tr("Keyboard Shortcuts…"));
+    keyboardShortcuts->setObjectName(QStringLiteral("commandKeyboardShortcuts"));
+    connect(keyboardShortcuts, &QAction::triggered, this, &MainWindow::keyboardShortcutsDialog);
+    // Settings (mac 1.9.3): Appearance, MCP control, Shortcuts and Updates.
+    auto *settingsAction = edit->addAction(tr("Settings…"));
+    settingsAction->setObjectName(QStringLiteral("commandSettings"));
+    settingsAction->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_Comma));
+    connect(settingsAction, &QAction::triggered, this, [this] { showSettings(); });
 
     auto *layerMenuActions = menuBar()->addMenu(tr("&Layer"));
     auto *newLayerAction = layerMenuActions->addAction(tr("New &Layer")); newLayerAction->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_N));
@@ -3682,29 +3643,16 @@ void MainWindow::createActions()
             QStringLiteral("Sharpen"), QStringLiteral("Reduce Noise"), QStringLiteral("Add Noise"), QStringLiteral("Vignette"),
             QStringLiteral("Bloom / Glow"), QStringLiteral("RGB Split"), QStringLiteral("Lens Effects"), QStringLiteral("Tonal Contrast")
         };
-        bool filters = false;
+        bool filters = false, divided = false;
+        const QSet<QString> hidden = FilterMenuSettings::hidden();
         for (const QString &kind : allKinds) {
-            if (kind == "Gaussian Blur") { filters = true; if (part == 0) adjustments->addSeparator(); }
-            if ((part == 1 && filters) || (part == 2 && !filters)) continue;
+            if (kind == "Gaussian Blur") filters = true;
+            // Settings › Filters' hidden ones are left out, but Search Commands lists them, off the menu's own actions.
+            if ((part == 1 && filters) || (part == 2 && !filters) || (filters && hidden.contains(kind))) continue;
+            if (filters && part == 0 && !divided) { adjustments->addSeparator(); divided = true; }
             if (!session_.canSaveAdjustment(kind)) continue;
             auto *act = adjustments->addAction(QString(kind).replace(QLatin1Char('&'), QStringLiteral("&&")) + (kind == QStringLiteral("Invert") ? QString() : QStringLiteral("…")));
-            connect(act, &QAction::triggered, this, [this, kind] {
-                QJsonObject settings;
-                if (kind == QStringLiteral("Gradient Map")) {
-                    const auto color = [](const QColor &value) {
-                        return QJsonObject{{QStringLiteral("red"), value.redF()},
-                            {QStringLiteral("green"), value.greenF()}, {QStringLiteral("blue"), value.blueF()}};
-                    };
-                    settings.insert(QStringLiteral("gradientMapSettings"), QJsonObject{
-                        {QStringLiteral("shadows"), color(session_.foregroundColor())},
-                        {QStringLiteral("highlights"), color(session_.backgroundColor())},
-                        {QStringLiteral("reversed"), false}
-                    });
-                }
-                if (!session_.addAdjustment(kind, settings)) return;
-                syncDocumentViews();
-                editAdjustmentLayer(kind);
-            });
+            connect(act, &QAction::triggered, this, [this, kind] { addAdjustmentLayer(kind); });
         }
     };
     connect(adjustments, &QMenu::aboutToShow, this, [adjustments, fillAdjustmentsMenu] { fillAdjustmentsMenu(adjustments, 0); });
@@ -3789,12 +3737,16 @@ void MainWindow::createActions()
     });
 
     auto *image = menuBar()->addMenu(tr("&Image"));
-    auto *levels = image->addAction(tr("Levels…")); levels->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_L));
-    auto *exposure = image->addAction(tr("Exposure…"));
-    auto *hueSaturation = image->addAction(tr("Hue/Saturation…")); hueSaturation->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_U));
+    // The adjustments in the Mac's order (CommandMenu "Image"), then the canvas's commands, then LX's own.
     auto *curves = image->addAction(tr("Curves…")); curves->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_M));
+    auto *levels = image->addAction(tr("Levels…")); levels->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_L));
+    auto *hueSaturation = image->addAction(tr("Hue/Saturation…")); hueSaturation->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_U));
+    auto *blackWhite = image->addAction(tr("Black && White…"));
+    auto *colorBalance = image->addAction(tr("Color Balance…"));
+    auto *exposure = image->addAction(tr("Exposure…"));
     auto *gradientMap = image->addAction(tr("Gradient Map…"));
     auto *grain = image->addAction(tr("Grain…"));
+    auto *invert = image->addAction(tr("&Invert")); invert->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_I));
     connect(levels, &QAction::triggered, this, &MainWindow::levelsDialog);
     connect(exposure, &QAction::triggered, this, &MainWindow::exposureDialog);
     connect(hueSaturation, &QAction::triggered, this, &MainWindow::hueSaturationDialog);
@@ -3802,14 +3754,14 @@ void MainWindow::createActions()
     connect(gradientMap, &QAction::triggered, this, &MainWindow::gradientMapDialog);
     connect(grain, &QAction::triggered, this, &MainWindow::grainDialog);
     image->addSeparator();
-    auto *imageSize = image->addAction(tr("Image Size…"));
-    imageSize->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_I));
     auto *canvasSize = image->addAction(tr("Canvas Size…"));
     canvasSize->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_C));
-    auto *cropAction = image->addAction(tr("Crop…"));
-    cropAction->setObjectName(QStringLiteral("imageCropAction"));
+    auto *imageSize = image->addAction(tr("Image Size…"));
+    imageSize->setShortcut(QKeySequence(Qt::CTRL | Qt::ALT | Qt::Key_I));
     auto *trimAction = image->addAction(tr("Trim…"));
     trimAction->setObjectName(QStringLiteral("imageTrimAction"));
+    auto *cropAction = image->addAction(tr("Crop…"));
+    cropAction->setObjectName(QStringLiteral("imageCropAction"));
     connect(imageSize, &QAction::triggered, this, &MainWindow::resizeImageDialog);
     connect(canvasSize, &QAction::triggered, this, &MainWindow::resizeCanvasDialog);
     connect(cropAction, &QAction::triggered, this, &MainWindow::cropDialog);
@@ -3824,30 +3776,17 @@ void MainWindow::createActions()
     auto *flipCanvasV = image->addAction(tr("Flip Canvas Vertical"));
     connect(flipCanvasH, &QAction::triggered, this, [this] { finishPendingCanvasEdits(); if (session_.flipCanvas(true)) syncDocumentViews(); });
     connect(flipCanvasV, &QAction::triggered, this, [this] { finishPendingCanvasEdits(); if (session_.flipCanvas(false)) syncDocumentViews(); });
+    image->addSeparator();
     auto *flatten = image->addAction(tr("Flatten Image"));
     connect(flatten, &QAction::triggered, this, [this] { if (session_.flattenImage()) syncDocumentViews(); });
-    image->addSeparator();
-    auto *invert = image->addAction(tr("&Invert")); invert->setShortcut(QKeySequence(Qt::CTRL | Qt::Key_I));
     connect(invert, &QAction::triggered, this, [this] {
         // With a mask targeted the command is "Invert Mask" (mac Image menu), limited to the selection like pixels are.
         const bool changed = session_.isMaskSelected() ? session_.invertLayerMask() : session_.invertActiveLayerPixels();
         if (changed) syncDocumentViews();
     });
     invert->setObjectName(QStringLiteral("cmdInvert"));
-    auto *blackWhite = image->addAction(tr("Black && White…"));
-    auto *colorBalance = image->addAction(tr("Color Balance…"));
     connect(blackWhite, &QAction::triggered, this, &MainWindow::blackWhiteDialog);
     connect(colorBalance, &QAction::triggered, this, &MainWindow::colorBalanceDialog);
-    auto *noise = image->addAction(tr("Add Noise…"));
-    connect(noise, &QAction::triggered, this, &MainWindow::addNoiseDialog);
-    auto *lens = image->addAction(tr("Lens Correction…"));
-    connect(lens, &QAction::triggered, this, [this] {
-        Layer *active=session_.activeLayer();if(!active||active->image.isNull())return;const QUuid target=active->id;const Layer original=*active;
-        QDialog dialog(this);dialog.setWindowTitle(tr("Lens Correction"));auto *layout=new QVBoxLayout(&dialog);auto *amount=new QDoubleSpinBox(&dialog);amount->setRange(-100,100);amount->setValue(0);amount->setDecimals(0);layout->addWidget(new ScrubLabel(tr("Remove Distortion"),amount,1.0,std::nullopt,&dialog));layout->addWidget(sliderField(amount));auto *hint=new QLabel(tr("Positive straightens barrel distortion; negative straightens pincushion distortion."),&dialog);hint->setWordWrap(true);layout->addWidget(hint);auto *previewEnabled=new QCheckBox(tr("Preview"),&dialog);previewEnabled->setChecked(true);previewEnabled->setObjectName(QStringLiteral("filterPreview"));layout->addWidget(previewEnabled);
-        rememberFilter(session_,dialog,false,QStringLiteral("lens"),{{QStringLiteral("distortion"),amount}});
-        session_.beginEdit(QStringLiteral("Lens Correction"));const auto preview=[this,&dialog,target,original,amount,previewEnabled]{if(previewEnabled->isChecked())previewFilter(&dialog,target,original,[a=amount->value()](EditorSession &s){return s.distortActiveLayer(a);});else restoreLayer(document_.get(),session_,target,original);canvas_->invalidateDocument();};connect(amount,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);connect(previewEnabled,&QCheckBox::toggled,&dialog,preview);auto *buttons=new QDialogButtonBox(QDialogButtonBox::Cancel|QDialogButtonBox::Ok,&dialog);connect(buttons,&QDialogButtonBox::accepted,&dialog,&QDialog::accept);connect(buttons,&QDialogButtonBox::rejected,&dialog,&QDialog::reject);layout->addWidget(buttons);if(runFloatingDialog(dialog)==QDialog::Accepted){previewEnabled->setChecked(true);preview();}else restoreLayer(document_.get(),session_,target,original);session_.endEdit();syncDocumentViews();
-    });
-
     auto *filterMenu = menuBar()->addMenu(tr("&Filter"));
     auto *lastFilter=filterMenu->addAction(tr("Last Filter"));lastFilter->setObjectName(QStringLiteral("cmdLastFilter"));
     lastFilter->setShortcut(QKeySequence(Qt::CTRL|Qt::ALT|Qt::Key_F));addAction(lastFilter);
@@ -3867,7 +3806,8 @@ void MainWindow::createActions()
     auto *reduceNoiseAction = filterMenu->addAction(tr("Reduce Noise…"));
     reduceNoiseAction->setObjectName(QStringLiteral("cmdReduceNoise"));
     connect(reduceNoiseAction, &QAction::triggered, this, &MainWindow::reduceNoiseDialog);
-    filterMenu->addAction(noise);
+    auto *noise = filterMenu->addAction(tr("Add Noise…"));
+    connect(noise, &QAction::triggered, this, &MainWindow::addNoiseDialog);
     auto *vignetteAction = filterMenu->addAction(tr("Vignette…"));
     auto *bloomGlowAction = filterMenu->addAction(tr("Bloom / Glow…"));
     auto *rgbSplitAction = filterMenu->addAction(tr("RGB Split…"));
@@ -3878,7 +3818,12 @@ void MainWindow::createActions()
     connect(lensEffectsAction, &QAction::triggered, this, &MainWindow::lensEffectsDialog);
     auto *tonalContrastAction = filterMenu->addAction(tr("Tonal Contrast…"));
     filterMenu->addSeparator();
+    // mac c3b8e51, 94f2194: Pixelate comes first of these, Retro Print after Dither.
+    auto *pixelate = filterMenu->addAction(tr("Pixelate…")); pixelate->setObjectName(QStringLiteral("cmdPixelate")); pixelate->setProperty("needsPixelLayer", true);
+    connect(pixelate, &QAction::triggered, this, &MainWindow::pixelateDialog);
     auto *ditherAction = filterMenu->addAction(tr("Dither…"));
+    auto *retroPrint = filterMenu->addAction(tr("Retro Print…")); retroPrint->setObjectName(QStringLiteral("cmdRetroPrint")); retroPrint->setProperty("needsPixelLayer", true);
+    connect(retroPrint, &QAction::triggered, this, &MainWindow::retroPrintDialog);
     auto *scanlines=filterMenu->addAction(tr("Scanlines…"));scanlines->setObjectName(QStringLiteral("cmdScanlines"));scanlines->setProperty("needsPixelLayer",true);
     connect(scanlines,&QAction::triggered,this,&MainWindow::scanlinesDialog);
     auto *volumetricAction = filterMenu->addAction(tr("Volumetric Light…")); volumetricAction->setObjectName(QStringLiteral("cmdVolumetricLight"));
@@ -3886,15 +3831,19 @@ void MainWindow::createActions()
     auto *rimAction = filterMenu->addAction(tr("Rim Light…")); rimAction->setObjectName(QStringLiteral("cmdRimLight"));
     connect(rimAction, &QAction::triggered, this, &MainWindow::rimLightDialog);
     for (QAction *item : {volumetricAction, rimAction}) item->setProperty("needsPixelLayer", true);
-    filterMenu->addAction(lens);
+    auto *lens = filterMenu->addAction(tr("Lens Correction…"));
+    connect(lens, &QAction::triggered, this, &MainWindow::lensCorrectionDialog);
     auto *cameraRaw = filterMenu->addAction(tr("Camera Raw Filter…"));
     cameraRaw->setShortcut(QKeySequence(Qt::CTRL | Qt::SHIFT | Qt::Key_A));
     connect(cameraRaw, &QAction::triggered, this, &MainWindow::cameraRawDialog);
     auto *removeBackground = filterMenu->addAction(tr("Remove Background…"));
-    filterMenu->addSeparator();
-    auto *contentFill = filterMenu->addAction(tr("Content-Aware Fill"));
-    contentFill->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
-    contentFill->setObjectName(QStringLiteral("commandContentAwareFill"));
+    // Which of them the menus list is Settings › Filters' (applyFilterMenus).
+    filterMenu_ = filterMenu;
+    const QVector<QAction *> layerFilters{gaussianBlur, motionBlur, progressive, sharpenAction, reduceNoiseAction, noise, vignetteAction,
+                                          bloomGlowAction, rgbSplitAction, lensEffectsAction, tonalContrastAction};
+    const QVector<QAction *> otherFilters{pixelate, ditherAction, retroPrint, scanlines, volumetricAction, rimAction, lens, cameraRaw, removeBackground};
+    Q_ASSERT(layerFilters.size() == FilterMenuSettings::layerFilters().size() && otherFilters.size() == FilterMenuSettings::otherFilters().size());
+    filterActions_ = {layerFilters, otherFilters};
     connect(gaussianBlur, &QAction::triggered, this, &MainWindow::gaussianBlurDialog);
     connect(motionBlur, &QAction::triggered, this, &MainWindow::motionBlurDialog);
     connect(vignetteAction, &QAction::triggered, this, &MainWindow::vignetteDialog);
@@ -3902,11 +3851,8 @@ void MainWindow::createActions()
     connect(ditherAction, &QAction::triggered, this, &MainWindow::ditherDialog);
     connect(tonalContrastAction, &QAction::triggered, this, &MainWindow::tonalContrastDialog);
     connect(removeBackground, &QAction::triggered, this, &MainWindow::removeBackgroundDialog);
-    connect(contentFill, &QAction::triggered, this, [this] {
-        if (!session_.contentAwareFill()) showMessage(this, tr("Content-Aware Fill"), tr("Not enough unselected opaque pixels surround this selection."));
-        else syncDocumentViews();
-    });
     for (QAction *item : filterMenu->actions()) item->setProperty("needsCommittedText", true);
+    applyFilterMenus();
     for (QAction *item : {levels, exposure, hueSaturation, curves, gradientMap, grain, invert, blackWhite, colorBalance, noise, lens}) item->setProperty("needsCommittedText", true);
     // mac canAdjustColors: an unhidden pixel layer, no mask targeted, one layer selected, a selection that isn't empty.
     for (QAction *item : {levels, exposure, hueSaturation, curves, gradientMap, grain, blackWhite, colorBalance, noise, lens,
@@ -4498,7 +4444,7 @@ void MainWindow::levelsDialog()
             if (live) session_.previewAdjustment(target, originalLayer.adjustment);
             else restoreLayer(document_.get(), session_, target, originalLayer);
         } else if (live) session_.previewAdjustment(target, levelsAdjustment(settings));
-        else previewFilter(&dialog, target, originalLayer, [settings](EditorSession &s) { return s.applyLevels(settings); });
+        else previewFilter(&dialog, target, originalLayer, [settings](EditorSession &s) { return s.applyLevels(settings); }, lookupPreviewLimit);
         canvas_->invalidateDocument();
     };
     const CanvasWidget::Tool previousTool = canvas_->tool(); int sampleMode = -1;
@@ -4769,7 +4715,7 @@ void MainWindow::hueSaturationDialog()
             if (live) session_.previewAdjustment(target, originalLayer.adjustment);
             else restoreLayer(document_.get(), session_, target, originalLayer);
         } else if(live) session_.previewAdjustment(target,liveValue());
-        else { liveValue(); previewFilter(&dialog, target, originalLayer, [settings](EditorSession &s) { return s.applyHueSaturation(settings); }); }
+        else { liveValue(); previewFilter(&dialog, target, originalLayer, [settings](EditorSession &s) { return s.applyHueSaturation(settings); }, lookupPreviewLimit); }
         canvas_->invalidateDocument();
     };
     connect(hue, qOverload<int>(&QSpinBox::valueChanged), &dialog, preview); connect(saturation, qOverload<int>(&QSpinBox::valueChanged), &dialog, preview); connect(lightness, qOverload<int>(&QSpinBox::valueChanged), &dialog, preview); connect(colorize, &QCheckBox::toggled, &dialog, preview); connect(invert, &QCheckBox::toggled, &dialog, preview);
@@ -4963,7 +4909,7 @@ void MainWindow::grainDialog()
     const QJsonObject originalAdjustment = active->adjustment; const Layer originalLayer=*active; quint32 seed = QRandomGenerator::global()->generate();
     if (live) { const QJsonObject saved = originalAdjustment.value(QStringLiteral("grainSettings")).toObject(); amount->setValue(saved.value(QStringLiteral("amount")).toDouble(25)); size->setValue(saved.value(QStringLiteral("size")).toDouble(1.5)); roughness->setValue(saved.value(QStringLiteral("roughness")).toDouble(50)); seed = quint32(saved.value(QStringLiteral("seed")).toDouble(seed)); }
     const auto value = [&] { return QJsonObject{{QStringLiteral("kind"), QStringLiteral("Grain")}, {QStringLiteral("grainSettings"), QJsonObject{{QStringLiteral("amount"), amount->value()}, {QStringLiteral("size"), size->value()}, {QStringLiteral("roughness"), roughness->value()}, {QStringLiteral("seed"), double(seed)}}}}; };
-    session_.beginEdit(live?QStringLiteral("Edit Grain"):QStringLiteral("Grain"));const auto preview=[this,&dialog,live,target,value,originalLayer,amount,size,roughness,seed,previewEnabled]{if(!previewEnabled->isChecked()){if(live)session_.previewAdjustment(target,originalLayer.adjustment);else restoreLayer(document_.get(), session_, target, originalLayer);}else if(live)session_.previewAdjustment(target,value());else previewFilter(&dialog,target,originalLayer,[a=amount->value(),z=size->value(),r=roughness->value(),seed](EditorSession &s){return s.applyGrain(a,z,r,seed);});canvas_->invalidateDocument();};connect(amount,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);connect(size,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);connect(roughness,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);
+    session_.beginEdit(live?QStringLiteral("Edit Grain"):QStringLiteral("Grain"));const auto preview=[this,&dialog,live,target,value,originalLayer,amount,size,roughness,seed,previewEnabled]{if(!previewEnabled->isChecked()){if(live)session_.previewAdjustment(target,originalLayer.adjustment);else restoreLayer(document_.get(), session_, target, originalLayer);}else if(live)session_.previewAdjustment(target,value());else previewFilter(&dialog,target,originalLayer,[a=amount->value(),z=size->value(),r=roughness->value(),seed](EditorSession &s){return s.applyGrain(a,z,r,seed);},fullSizePreview);canvas_->invalidateDocument();};connect(amount,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);connect(size,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);connect(roughness,qOverload<double>(&QDoubleSpinBox::valueChanged),&dialog,preview);
     addScrubRow(form, tr("Amount"), amount); addScrubRow(form, tr("Size"), size, true); addScrubRow(form, tr("Roughness"), roughness); layout->addLayout(form); layout->addWidget(previewEnabled); connect(previewEnabled,&QCheckBox::toggled,&dialog,preview);
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
     connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept); connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject); layout->addWidget(buttons);
@@ -5572,68 +5518,6 @@ void MainWindow::vignetteDialog()
     syncDocumentViews();
 }
 
-void MainWindow::bloomGlowDialog()
-{
-    if (session_.activeLayer() && session_.activeLayer()->adjustment.value("kind").toString() == "Bloom / Glow") { filterLayerDialog("Bloom / Glow"); return; }
-    Layer *active = session_.activeLayer();
-    if (!active || active->group || active->image.isNull()) return;
-    const QUuid target = active->id;
-    const Layer original = *active;
-
-    QDialog dialog(this);
-    dialog.setWindowTitle(tr("Bloom / Glow"));
-    auto *layout = new QVBoxLayout(&dialog);
-    auto *form = new QFormLayout;
-
-    auto *amount = new QDoubleSpinBox(&dialog);
-    amount->setRange(0, 100);
-    amount->setValue(40);
-    amount->setSuffix(tr("%"));
-    addScrubRow(form, tr("Amount"), amount);
-
-    auto *radius = new QDoubleSpinBox(&dialog);
-    radius->setRange(1, 150);
-    radius->setValue(24);
-    radius->setSuffix(tr(" px"));
-    addScrubRow(form, tr("Radius"), radius, true);
-
-    layout->addLayout(form);
-
-    auto *previewEnabled = new QCheckBox(tr("Preview"), &dialog);
-    previewEnabled->setChecked(true);
-    previewEnabled->setObjectName(QStringLiteral("filterPreview"));
-    layout->addWidget(previewEnabled);
-
-    rememberFilter(session_, dialog, false, QStringLiteral("bloomGlow"), {{QStringLiteral("amount"), amount}, {QStringLiteral("radius"), radius}});
-    session_.beginEdit(QStringLiteral("Bloom / Glow"));
-    const auto preview = [this, &dialog, target, original, amount, radius, previewEnabled] {
-        if (previewEnabled->isChecked())
-            previewFilter(&dialog, target, original, [a = amount->value(), r = radius->value()](EditorSession &s) { return s.applyBloomGlow(a, r); });
-        else restoreLayer(document_.get(), session_, target, original);
-        canvas_->invalidateDocument();
-    };
-
-    connect(amount, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, preview);
-    connect(radius, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, preview);
-    connect(previewEnabled, &QCheckBox::toggled, &dialog, preview);
-
-    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Cancel | QDialogButtonBox::Ok, &dialog);
-    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
-    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
-    layout->addWidget(buttons);
-
-    preview();
-
-    if (runFloatingDialog(dialog) == QDialog::Accepted) {
-        previewEnabled->setChecked(true);
-        preview();
-    } else {
-        restoreLayer(document_.get(), session_, target, original);
-    }
-    session_.endEdit();
-    syncDocumentViews();
-}
-
 void MainWindow::tonalContrastDialog()
 {
     Layer *active = session_.activeLayer();
@@ -5862,12 +5746,12 @@ void MainWindow::rimLightDialog()
     auto *previewEnabled = new QCheckBox(tr("Preview"), &dialog); previewEnabled->setChecked(true); previewEnabled->setObjectName(QStringLiteral("filterPreview"));
     layout->addWidget(previewEnabled);
     auto *status = new QLabel(&dialog); status->setEnabled(false); layout->addWidget(status);
-    status->setText(RimLighting::hasSubject(original.image) ? QString() : tr("Finding the subject…"));
+    status->setText(RimLighting::hasSubject(previewSource(original, previewLimit).image) ? QString() : tr("Finding the subject…"));
     session_.beginEdit(QStringLiteral("Rim Light"));
     const auto preview = [this, &dialog, target, original, settings, previewEnabled, status] {
         if (previewEnabled->isChecked()) previewFilter(&dialog, target, original, [value = *settings](EditorSession &s) { return s.applyRimLight(value); });
         else restoreLayer(document_.get(), session_, target, original);
-        if (RimLighting::hasSubject(original.image)) status->clear();
+        if (RimLighting::hasSubject(previewSource(original, previewLimit).image)) status->clear();
         canvas_->invalidateDocument();
     };
     std::function<void()> rebuild;
@@ -6067,6 +5951,47 @@ void MainWindow::volumetricLightDialog()
     syncDocumentViews();
 }
 
+void MainWindow::addAdjustmentLayer(const QString &kind)
+{
+    QJsonObject settings;
+    if (kind == QStringLiteral("Gradient Map")) {
+        const auto color = [](const QColor &value) {
+            return QJsonObject{{QStringLiteral("red"), value.redF()},
+                {QStringLiteral("green"), value.greenF()}, {QStringLiteral("blue"), value.blueF()}};
+        };
+        settings.insert(QStringLiteral("gradientMapSettings"), QJsonObject{
+            {QStringLiteral("shadows"), color(session_.foregroundColor())},
+            {QStringLiteral("highlights"), color(session_.backgroundColor())},
+            {QStringLiteral("reversed"), false}
+        });
+    }
+    if (!session_.addAdjustment(kind, settings)) return;
+    syncDocumentViews();
+    editAdjustmentLayer(kind);
+}
+
+// The Filter menu with the filters Settings › Filters leaves shown: Last Filter, then each group that's left after a divider
+// (mac FilterMenuSettings.visibleGroups). The layers panel's filter button goes when none that can be a layer is left. A
+// hidden filter's action stays the window's, for Search Commands.
+void MainWindow::applyFilterMenus()
+{
+    if (!filterMenu_) return;
+    const QSet<QString> hidden = FilterMenuSettings::hidden();
+    const QList<QAction *> all = filterMenu_->actions();
+    for (qsizetype i = 1; i < all.size(); ++i) { filterMenu_->removeAction(all[i]); if (all[i]->isSeparator()) delete all[i]; }
+    const QStringList *names[] = {&FilterMenuSettings::layerFilters(), &FilterMenuSettings::otherFilters()};
+    for (qsizetype group = 0; group < filterActions_.size(); ++group) {
+        bool divided = false;
+        for (qsizetype i = 0; i < filterActions_[group].size(); ++i) {
+            if (hidden.contains(names[group]->at(i))) continue;
+            if (!divided) { filterMenu_->addSeparator(); divided = true; }
+            filterMenu_->addAction(filterActions_[group][i]);
+        }
+    }
+    const QStringList &layers = FilterMenuSettings::layerFilters();
+    if (filterLayerMenuButton_) filterLayerMenuButton_->setVisible(std::any_of(layers.begin(), layers.end(), [&](const QString &name) { return !hidden.contains(name); }));
+}
+
 void MainWindow::editAdjustmentLayer(const QString &kind)
 {
     if (kind == QStringLiteral("Hue/Saturation")) hueSaturationDialog();
@@ -6202,11 +6127,6 @@ void MainWindow::lensEffectsDialog()
     previewEnabled->setObjectName(QStringLiteral("filterPreview"));
     previewEnabled->setVisible(!live);
     layout->addWidget(previewEnabled);
-    if (session_.document()->selection && !live) {
-        auto *limited = new QLabel(tr("Limited to the selection"), &dialog);
-        limited->setEnabled(false);
-        layout->addWidget(limited);
-    }
 
     session_.beginEdit(live ? tr("Edit Lens Effects") : QStringLiteral("Lens Effects"));
     const auto layerValue = [original, settings] {
@@ -6390,7 +6310,7 @@ void MainWindow::ditherDialog()
         for (const auto &[row, visible] : rows) form->setRowVisible(row, visible());
     };
     const auto preview = [this, &dialog, target, original, settings, previewEnabled] {
-        if (previewEnabled->isChecked()) previewFilter(&dialog, target, original, [value = *settings](EditorSession &s) { return s.applyDither(value); });
+        if (previewEnabled->isChecked()) previewFilter(&dialog, target, original, [value = *settings](EditorSession &s) { return s.applyDither(value); }, fullSizePreview);
         else restoreLayer(document_.get(), session_, target, original);
         canvas_->invalidateDocument();
     };
@@ -6507,7 +6427,7 @@ void MainWindow::addNoiseDialog()
         } else {
             previewFilter(&dialog, target, original, [a = float(amount->value()), gaussian = distribution->currentIndex() == 1, mono = monochromatic->isChecked(), seed](EditorSession &s) {
                 return s.addNoiseToActiveLayer(a, gaussian, mono, seed);
-            });
+            }, fullSizePreview);
         }
         canvas_->invalidateDocument();
     };
@@ -7043,7 +6963,7 @@ void MainWindow::importImages()
     importImageFiles(paths);
 }
 
-bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<QPointF> &requestedCenter)
+bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<QPointF> &requestedCenter, const RawOverrides &overrides, QString *error)
 {
     QStringList expanded;
     for(const QString &path:paths){if(QFileInfo(path).isDir()){const QDir dir(path);for(const auto &file:dir.entryList(QDir::Files,QDir::Name|QDir::IgnoreCase)){const QString suffix=QFileInfo(file).suffix().toLower();if(QStringList{QStringLiteral("pdf"),QStringLiteral("gif"),QStringLiteral("png"),QStringLiteral("jpg"),QStringLiteral("jpeg"),QStringLiteral("webp"),QStringLiteral("tif"),QStringLiteral("tiff"),QStringLiteral("exr"),QStringLiteral("hdr"),QStringLiteral("heic"),QStringLiteral("heif"),QStringLiteral("hif"),QStringLiteral("svg"),QStringLiteral("svgz"),QStringLiteral("psd")}.contains(suffix)||RawImporter::matches(dir.filePath(file)))expanded<<dir.filePath(file);}}else expanded<<path;}
@@ -7055,7 +6975,7 @@ bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<
     const bool startsDocument = !document_;
     // A batch is one undo step, however many files come in; failures add nothing (mac drainImports beginEdit).
     const bool photoshopOnly = !paths.isEmpty() && std::all_of(paths.cbegin(), paths.cend(), [](const QString &path) { return PSDReader::matches(path); });
-    session_.beginEdit(photoshopOnly ? QStringLiteral("Import Photoshop File") : QStringLiteral("Import Images"));
+    session_.beginEdit(photoshopOnly ? QStringLiteral("Import Photoshop File") : QStringLiteral("Import"));
     for (const QString &path : expanded) {
         if (RawImporter::matches(path)) {
             // The size is checked against what the document already holds before any develop work (mac drainImports).
@@ -7069,6 +6989,24 @@ bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<
             if (rawWidth > DocumentLimits::maxSide || rawHeight > DocumentLimits::maxSide || qint64(rawWidth) * rawHeight > DocumentLimits::documentPixelBudget() - used) {
                 failures << tr("%1: This import exceeds the current %2-megapixel document budget or %3-pixel side limit.")
                     .arg(QFileInfo(path).fileName()).arg(DocumentLimits::documentBudgetMegapixels()).arg(DocumentLimits::maxSide);
+                continue;
+            }
+            if (overrides) {
+                const auto asShot = RawImporter::asShot(path);
+                if (!asShot) { failures << tr("%1: The image could not be read. It may be damaged or unavailable.").arg(QFileInfo(path).fileName()); continue; }
+                RawDevelopSettings settings;
+                try { settings = overrides(*asShot, !RawImporter::lensProfile(path).isEmpty()); } catch (...) { session_.endEdit(); throw; }
+                BusyPanel progress(this, tr("Import"), tr("Developing “%1”…").arg(QFileInfo(path).fileName()));
+                progress.show();
+                QFutureWatcher<QImage> watcher;
+                QEventLoop loop;
+                connect(&watcher, &QFutureWatcher<QImage>::finished, &loop, &QEventLoop::quit);
+                watcher.setFuture(QtConcurrent::run([path, settings] { return RawImporter::develop(path, settings); }));
+                if (!watcher.isFinished()) loop.exec();
+                progress.finish();
+                const QImage image = watcher.result();
+                if (!image.isNull() && session_.insertImage(image, QFileInfo(path).completeBaseName(), center)) imported = true;
+                else failures << tr("%1: The image could not be read. It may be damaged or unavailable.").arg(QFileInfo(path).fileName());
                 continue;
             }
             RawDevelopDialog dialog(this, path);
@@ -7110,14 +7048,15 @@ bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<
                 }
                 if (!confirmed) continue;
             }
-            if (const auto profile = CMYKProfile::fromData(result.cmykProfile)) CMYK::choose(*profile);
             const auto boards = result.artboards();
+            // A CMYK file making a new document: its profile is kept and chosen, for proofing and for CMYK export when
+            // it's asked for (mac 896d5c8). One brought into an open document changes nothing.
+            if (const auto profile = CMYKProfile::fromData(result.cmykProfile); profile && (!session_.document() || !boards.isEmpty())) adoptCMYK(*profile);
             if (!boards.isEmpty()) {
                 session_.endEdit();
                 for (const auto &[name, doc] : boards) { EditorSession opened; opened.setDocument(std::make_shared<Document>(doc), false); installInNewTab(std::move(opened), name); }
-                session_.beginEdit(QStringLiteral("Import Images")); imported = true; continue;
+                session_.beginEdit(QStringLiteral("Import")); imported = true; continue;
             }
-            if(const auto profile=CMYKProfile::fromData(result.cmykProfile))CMYK::choose(*profile);
             if (!session_.insertPhotoshop(result, QFileInfo(path).completeBaseName(), center, &psdError)) {
                 failures << tr("%1: %2").arg(QFileInfo(path).fileName(), psdError);
                 continue;
@@ -7155,11 +7094,14 @@ bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<
             continue;
         }
 
-        QString readError; QImage image = ImageImporter::read(path, &readError);
+        QByteArray inkProfile;
+        const bool startsWithThis = !session_.document();
+        QString readError; QImage image = ImageImporter::read(path, &readError, &inkProfile);
         if (image.isNull() || !session_.insertImage(image, QFileInfo(path).completeBaseName(), center)) {
             failures << tr("%1: %2").arg(QFileInfo(path).fileName(), readError);
             continue;
         }
+        if (const auto profile = CMYKProfile::fromData(inkProfile); profile && startsWithThis) adoptCMYK(*profile);
         imported = true;
     }
     session_.endEdit();
@@ -7170,7 +7112,8 @@ bool MainWindow::importImageFiles(const QStringList &paths, const std::optional<
             tabs_->setTabText(currentTab_, QFileInfo(session_.sourceImagePath).completeBaseName());
     }
     if (imported) syncDocumentViews();
-    if (!failures.isEmpty()) showMessage(this, tr("Some Images Could Not Be Imported"), failures.join(QLatin1Char('\n')));
+    if (error) *error = failures.join(QLatin1Char('\n'));
+    else if (!failures.isEmpty()) showMessage(this, tr("Some Images Could Not Be Imported"), failures.join(QLatin1Char('\n')));
     return imported;
 }
 
@@ -7963,7 +7906,8 @@ void MainWindow::autosave()
     for (int i = 0; i < workspaceTabs_.size(); ++i) {
         EditorSession &candidate = workspaceTabs_[i];
         const auto &doc = candidate.document();
-        if (!doc || !candidate.isModified() || candidate.isPainting()) continue;
+        // A panel's preview is on the document until it closes: saved then, never what is only being tried out.
+        if (!doc || !candidate.isModified() || candidate.isPainting() || candidate.isEditing()) continue;
         if (doc->projectPath.isEmpty()) {
             saveRecoveryAsync(i);
         } else {
@@ -8210,6 +8154,7 @@ bool MainWindow::openProject(const QString &requestedPath)
             }
             if (!confirmed) return false;
         }
+        if (const auto profile = CMYKProfile::fromData(result.cmykProfile)) adoptCMYK(*profile);
         const auto boards = result.artboards();
         if (!boards.isEmpty()) {
             for (const auto &[name, doc] : boards) { EditorSession opened; opened.setDocument(std::make_shared<Document>(doc), false); installInNewTab(std::move(opened), name); }
@@ -8380,7 +8325,11 @@ void MainWindow::installInNewTab(EditorSession session, const QString &title)
     session_ = workspaceTabs_.at(currentTab_); syncDocumentViews();
 }
 
-bool MainWindow::copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, bool newTab, const std::optional<QPointF> &point, const QString &historyName)
+// Copies layers (folders with all they hold) into another project, or a new one, as one undo step there. They keep their
+// position, measured from the canvas's center: on a canvas of the same size that's the very same place; on a larger one, as
+// far from the middle, not up in its corner. Only when none of them would show there are they centered on it, together
+// (mac 7ac2622, 36e99fe).
+bool MainWindow::copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, bool newTab, const QString &historyName)
 {
     if (ids.isEmpty()) return false;
     stashCurrentTab();
@@ -8418,7 +8367,8 @@ bool MainWindow::copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, boo
         if (layer.image.isNull() || !layer.adjustment.isEmpty()) { layer.maskSourceId.reset(); continue; }
         // Baked in the layer's own grid: its transform, raster mask and effects come along unchanged.
         const QImage baked = LayerRenderer::bakeLiveMask(sourceSnapshot, layer);
-        if (!baked.isNull()) { layer.image = baked; layer.text.reset(); layer.shape = {}; layer.shapeStyle.reset(); }
+        // A GIF's or movie's frame the same: played, it would be shown whole.
+        if (!baked.isNull()) { layer.image = baked; layer.text.reset(); layer.shape = {}; layer.shapeStyle.reset(); layer.gif.reset(); layer.movie.reset(); }
         layer.maskSourceId.reset();
     }
 
@@ -8446,19 +8396,18 @@ bool MainWindow::copyLayersToTab(const QVector<QUuid> &ids, int targetIndex, boo
         showMessage(this, tr("Layers Too Large"), tr("The copied layers exceed this project's %1-megapixel limit.").arg(DocumentLimits::documentBudgetMegapixels()));
         return false;
     }
-    // One layer keeps its own centre as the anchor; several keep where they sit relative to each other, anchored at the
-    // middle of their drawn pixels (mac copyLayers).
-    QPointF anchor(sourceSnapshot.canvasSize.width() / 2.0, sourceSnapshot.canvasSize.height() / 2.0);
-    {
-        QRectF united;
-        for (const Layer &layer : copied) if (!layer.group) united |= QRectF(layer.transform.origin, layer.transform.size);
-        const auto root = std::find_if(copied.cbegin(), copied.cend(), [&ids](const Layer &layer) { return ids.contains(layer.id); });
-        if (ids.size() == 1 && root != copied.cend()) anchor = root->transform.center();
-        else if (!united.isNull()) anchor = united.center();
+    QVector<QRectF> drawn;
+    QRectF whole;
+    for (const Layer &layer : std::as_const(copied)) if (!layer.group && layer.adjustment.isEmpty() && (!layer.image.isNull() || layer.text)) {
+        drawn.append(layer.transform.unitToDocument().mapRect(QRectF(0, 0, 1, 1)));
+        whole |= drawn.constLast();
     }
-    if(fitted)anchor=fitted->center();
-    const QPointF destination = !fitted&&point?*point:QPointF(session_.document()->canvasSize.width()/2.0,session_.document()->canvasSize.height()/2.0);
-    const QPointF offset = destination - anchor;
+    const QSizeF size = session_.document()->canvasSize;
+    // Whole pixels, so the layers aren't resampled.
+    QPointF offset(std::round((size.width() - sourceSnapshot.canvasSize.width()) / 2), std::round((size.height() - sourceSnapshot.canvasSize.height()) / 2));
+    if (fitted) offset = QPointF(size.width() / 2, size.height() / 2) - fitted->center();   // a new project is fitted around the layers
+    else if (!drawn.isEmpty() && std::none_of(drawn.cbegin(), drawn.cend(), [&](const QRectF &each) { return each.translated(offset).intersects(QRectF(QPointF(), size)); }))
+        offset = QPointF(std::round(size.width() / 2 - whole.center().x()), std::round(size.height() / 2 - whole.center().y()));
     QHash<QUuid, QUuid> mapping;
     for (const Layer &layer : copied) mapping.insert(layer.id, QUuid::createUuid());
     for (Layer &layer : copied) {
@@ -8541,12 +8490,17 @@ void MainWindow::selectLayer(const QModelIndex &index)
     canvas_->update();
 }
 
+std::array<double, 5> MainWindow::transformFieldValues() const
+{
+    return {xField_->value(), yField_->value(), widthField_->value(), heightField_->value(), rotationField_->value()};
+}
+
 void MainWindow::updateInspector()
 {
     if (gifTimeline_) gifTimeline_->refresh(canvasOnly_);
     if (movieTimeline_) movieTimeline_->refresh(canvasOnly_);
     if (!document_ || !document_->activeLayerId) {
-        const std::array<QWidget *, 14> fields = {xLabel_, xField_, yLabel_, yField_, widthLabel_, widthField_, heightLabel_, heightField_, scaleField_, rotationLabel_, rotationField_, sampling_, blendMode_, opacitySlider_};
+        const std::array<QWidget *, 15> fields = {xLabel_, xField_, yLabel_, yField_, widthLabel_, widthField_, heightLabel_, heightField_, scaleField_, rotationLabel_, rotationField_, sampling_, blendMode_, opacitySlider_, layerOpacityField_};
         for (QWidget *field : fields) {
             if (field) field->setEnabled(false);
         }
@@ -8557,7 +8511,7 @@ void MainWindow::updateInspector()
         return layer.id == *document_->activeLayerId;
     });
     if (it == document_->layers.cend()) return;
-    const std::array<QWidget *, 14> fields = {xLabel_, xField_, yLabel_, yField_, widthLabel_, widthField_, heightLabel_, heightField_, scaleField_, rotationLabel_, rotationField_, sampling_, blendMode_, opacitySlider_};
+    const std::array<QWidget *, 15> fields = {xLabel_, xField_, yLabel_, yField_, widthLabel_, widthField_, heightLabel_, heightField_, scaleField_, rotationLabel_, rotationField_, sampling_, blendMode_, opacitySlider_, layerOpacityField_};
     for (QWidget *field : fields) if (field) field->setEnabled(true);
     const QSignalBlocker bx(xField_), by(yField_), bw(widthField_), bh(heightField_), bs(scaleField_), br(rotationField_), bo(opacitySlider_), bb(blendMode_), bsample(sampling_);
     const QRectF groupBounds = session_.selectedLayerIds().size() > 1 ? session_.selectedLayersBounds() : QRectF();
@@ -8572,13 +8526,23 @@ void MainWindow::updateInspector()
         scaleField_->setValue(shown.size.width()/std::max(1,pixels.width())*100); rotationField_->setValue(shown.rotation);
         scaleField_->setEnabled(true); sampling_->setEnabled(true);
     }
+    shownTransformFields_ = transformFieldValues();
+    shownScale_ = scaleField_->value();
     sampling_->setCurrentIndex(2-int(it->transform.sampling));
     // mac canEditOpacity / canEditAppearance: opacity needs one layer or folder selected; blending also not a folder.
     const bool single = session_.selectedLayerIds().size() <= 1;
     if (opacitySlider_) opacitySlider_->setEnabled(single);
     if (layerOpacityLabel_) layerOpacityLabel_->setEnabled(single);
+    if (layerOpacityField_) layerOpacityField_->setEnabled(single);
     if (blendMode_) blendMode_->setEnabled(single && !it->group);
-    opacitySlider_->setValue(qRound(it->opacity * 100));
+    const int shownOpacity = qRound(it->opacity * 100);
+    opacitySlider_->setValue(shownOpacity);
+    // What's being typed for this layer is kept; for another one it's dropped, never applied to the wrong layer.
+    if (!layerOpacityField_->hasFocus() || opacityFieldLayer_ != it->id || layerOpacityField_->value() != shownOpacity) {
+        const QSignalBlocker blocker(layerOpacityField_);
+        layerOpacityField_->setValue(shownOpacity);
+    }
+    opacityFieldLayer_ = it->id;
     const int blendIndex = std::clamp(int(it->blendMode), 0, blendMode_->count() - 1);
     blendMode_->setCurrentIndex(blendIndex);
     updateCommandStates();
@@ -8618,6 +8582,7 @@ void MainWindow::updateCommandStates()
     if (QAction *item = action("cmdInvert")) item->setText(session_.isMaskSelected() ? tr("Invert Mask") : tr("&Invert"));   // enabled state below
     if (QAction *last = action("cmdLastFilter")) last->setText(session_.hasLastFilter() ? tr("Last Filter: %1").arg(session_.lastFilterName()) : tr("Last Filter"));
     enabled("commandSave", hasDocument); enabled("commandSaveAs", hasDocument); enabled("commandExportPng", hasDocument); enabled("commandExportAs", hasDocument);
+    enabled("cmdProofColors", hasDocument); enabled("cmdGamutWarning", hasDocument);
     enabled("imageTrimAction", hasDocument); enabled("imageCropAction", hasDocument);
     enabled("commandCut", text || (hasSelection && canCopy)); enabled("commandCopy", text || canCopy || (hasActive && !hasSelection && !session_.isMaskSelected())); enabled("commandCopyMerged", hasDocument && hasSelection);
     enabled("commandPaste", text || !clipboardImage_.isNull() || (QGuiApplication::clipboard()->mimeData() && QGuiApplication::clipboard()->mimeData()->hasFormat(QStringLiteral("application/x-compositor-copied-layer"))) || (QGuiApplication::clipboard()->mimeData() && QGuiApplication::clipboard()->mimeData()->hasImage()));
@@ -8672,7 +8637,7 @@ void MainWindow::updateCommandStates()
         enabled("cmdDepth16", depthOk && (active->image.isNull() || !DeepImage::isDeep(active->image) || DeepImage::isHDR(active->image)));
         enabled("cmdDepth8", depthOk && !active->image.isNull() && DeepImage::isDeep(active->image));
         enabled("cmdInvert", invertOk);
-        enabled("commandContentAwareFill", adjustable && hasSelection);
+        enabled("commandContentAwareFill", session_.canContentAwareFill());
         for (const char *name : {"cmdImageSize", "cmdCanvasSize", "cmdFlipCanvasH", "cmdFlipCanvasV", "cmdFlatten", "cmdFit", "cmdActual", "cmdZoomIn", "cmdZoomOut", "commandGridSettings"}) enabled(name, hasDocument);
         for (const char *name : {"cmdFill", "cmdFillForeground", "cmdFillBackground"}) enabled(name, text || paintOk);
         enabled("cmdClearPixels", paintOk && hasSelection);
@@ -8700,6 +8665,8 @@ void MainWindow::updateCommandStates()
     }
     if (layerMenuButton_) layerMenuButton_->setEnabled(session_.canEditLayers());
     if (filterLayerMenuButton_) filterLayerMenuButton_->setEnabled(session_.canEditLayers());
+    if (alignButton_) alignButton_->setEnabled(session_.canAlignLayers());
+    if (warpButton_) warpButton_->setEnabled(canvas_ && canvas_->canBeginWarp());
     if (canvasOnly_ && !session_.hasDocument()) toggleCanvasOnly();
     if (actionFullscreen_) actionFullscreen_->setEnabled(canvasOnly_ || session_.hasDocument());
     if (auto *btn = findChild<QToolButton *>(QStringLiteral("deleteLayerButton"))) {
@@ -9116,28 +9083,26 @@ void MainWindow::dropEvent(QDropEvent *event)
         for (const auto &part : event->mimeData()->data(QStringLiteral("application/x-compositor-layers")).split('\n')) {
             const QUuid id(QString::fromUtf8(part)); if (!id.isNull() && !ids.contains(id)) ids.push_back(id);
         }
-        const QPoint canvasPoint = canvas_->mapFrom(this,event->position().toPoint());
-        if (copyLayersToTab(ids,currentTab_,false,canvas_->documentPointAt(canvasPoint))) {
+        if (copyLayersToTab(ids, currentTab_, false)) {
             event->setDropAction(Qt::CopyAction); event->accept();
         }
         return;
     }
     if (event->mimeData()->hasImage()) {
         const QImage image = qvariant_cast<QImage>(event->mimeData()->imageData());
-        const QPoint canvasPoint = canvas_->mapFrom(this, event->position().toPoint());
-        if (!image.isNull() && session_.insertImage(image, tr("Dropped Image"), canvas_->documentPointAt(canvasPoint))) { syncDocumentViews(); event->acceptProposedAction(); }
+        // Centered on the canvas, as File › Import places it, wherever it was let go (mac d56906e).
+        if (!image.isNull() && session_.insertImage(image, tr("Dropped Image"))) { syncDocumentViews(); event->acceptProposedAction(); }
         return;
     }
     if (!event->mimeData()->hasUrls()) return;
     QStringList paths;
     for (const QUrl &url : event->mimeData()->urls()) if (url.isLocalFile()) paths << url.toLocalFile();
-    const QPoint canvasPoint = canvas_->mapFrom(this, event->position().toPoint());
-    if (receiveFiles(paths, canvas_->documentPointAt(canvasPoint))) event->acceptProposedAction();
+    if (receiveFiles(paths)) event->acceptProposedAction();
 }
 
 // Files handed to the window (drop, command line): at most one project, opened first, then whatever images came with
 // it (mac ProjectController.receive).
-bool MainWindow::receiveFiles(const QStringList &paths, const std::optional<QPointF> &point)
+bool MainWindow::receiveFiles(const QStringList &paths)
 {
     QStringList projects, others;
     for (const QString &path : paths) {
@@ -9159,7 +9124,7 @@ bool MainWindow::receiveFiles(const QStringList &paths, const std::optional<QPoi
         if (!openProject(projects.constFirst())) return false;
         handled = true;
     }
-    if (!others.isEmpty()) handled = importImageFiles(others, projects.isEmpty() ? point : std::nullopt) || handled;
+    if (!others.isEmpty()) handled = importImageFiles(others) || handled;
     return handled;
 }
 
@@ -9264,6 +9229,11 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
             if (!layerSearch_->text().isEmpty()) layerSearch_->clear();
             else { setLayerSearchOpen(false); if (canvas_) canvas_->setFocus(); }
         }
+        event->accept(); return true;
+    }
+    if (watched == layerOpacityField_ && (event->type() == QEvent::ShortcutOverride || event->type() == QEvent::KeyPress)
+        && static_cast<QKeyEvent *>(event)->key() == Qt::Key_Escape) {
+        if (event->type() == QEvent::KeyPress && canvas_) canvas_->setFocus();
         event->accept(); return true;
     }
     if (watched->objectName() == "toolRailViewport" && event->type() == QEvent::Resize) {

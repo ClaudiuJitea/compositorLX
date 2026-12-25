@@ -93,6 +93,7 @@ MovieTimeline::MovieTimeline(EditorSession &session, std::function<void()> chang
     ticker_ = new QTimer(this); ticker_->setInterval(16); ticker_->setTimerType(Qt::PreciseTimer);
     connect(ticker_, &QTimer::timeout, this, [this] { tick(); });
     connect(&watcher_, &QFutureWatcher<Result>::finished, this, [this] { finished(); });
+    connect(&cueing_, &QFutureWatcherBase::finished, this, [this] { takeCued(false); });
     connect(play_, &QToolButton::clicked, this, [this] { togglePlayback(); });
     connect(mute_, &QToolButton::clicked, this, [this] { setMuted(!muted_); });
     connect(playhead_, &QSlider::sliderPressed, this, [this] {
@@ -117,6 +118,7 @@ MovieTimeline::~MovieTimeline()
 {
     ++generation_;
     watcher_.waitForFinished();
+    cueing_.waitForFinished();
 }
 
 const Layer *MovieTimeline::layer() const
@@ -141,6 +143,7 @@ void MovieTimeline::refresh(bool canvasOnly)
     const bool visible = !canvasOnly && active && active->movie;
     if (!visible || active->id != layerId_ || (active->movie && active->movie->bookmark != link_.bookmark)) {
         stop();
+        releaseSource();
         fail({});
     }
     setVisible(visible);
@@ -148,6 +151,69 @@ void MovieTimeline::refresh(bool canvasOnly)
     layerId_ = active->id;
     link_ = *active->movie;
     updateBar();
+    cue();
+}
+
+void MovieTimeline::cue()
+{
+    const QString path = EditorSession::moviePath(link_);
+    if (path.isEmpty() || path == cuePath_ || path == decoderPath_ || cueing_.isRunning()) return;
+    cuePath_ = path;
+    if (!QFileInfo(path).isFile()) return;   // a movie that can't be opened says so when it's played
+    const double seconds = link_.seconds >= link_.duration ? 0 : link_.seconds;
+    cueing_.setFuture(QtConcurrent::run([path, seconds]() -> std::shared_ptr<MovieDecoder> {
+        std::shared_ptr<MovieDecoder> opened = MovieDecoder::open(path);
+        if (opened) (void)opened->frame(seconds, nullptr, QSize(previewSide, previewSide));
+        return opened;
+    }));
+}
+
+// The movie being opened, once it is: at once with `wait`, for what needs it now.
+void MovieTimeline::takeCued(bool wait)
+{
+    if (wait) cueing_.waitForFinished();
+    if (!cueing_.isFinished() || cueing_.future().resultCount() == 0) return;
+    const std::shared_ptr<MovieDecoder> opened = cueing_.result();
+    const QString path = EditorSession::moviePath(link_);
+    cueing_.setFuture({});
+    if (decoder_ || !opened) return;
+    if (path != cuePath_ || layerId_.isNull()) { cue(); return; }   // another movie was picked meanwhile
+    decoder_ = opened;
+    decoderPath_ = path;
+    prepareSound();
+}
+
+void MovieTimeline::prepareSound()
+{
+#ifdef COMPOSITOR_HAVE_MULTIMEDIA
+    // Muted, the movie plays without its soundtrack at all: the picture has nothing to wait for.
+    if (muted_ || !decoder_ || !decoder_->info().hasAudio) return;
+    if (!sound_) {
+#ifdef COMPOSITOR_DEV_PLUGIN_DIR
+        QCoreApplication::addLibraryPath(QStringLiteral(COMPOSITOR_DEV_PLUGIN_DIR));
+#endif
+        sound_ = new QMediaPlayer(this);
+        output_ = new QAudioOutput(this);
+        sound_->setAudioOutput(output_);
+    }
+    if (sound_->source() == QUrl::fromLocalFile(decoderPath_)) return;
+    sound_->setSource(QUrl::fromLocalFile(decoderPath_));
+    // The picture is decoded here, so the player only gives the sound.
+    sound_->setActiveVideoTrack(-1);
+#endif
+}
+
+void MovieTimeline::startSound(double seconds)
+{
+#ifdef COMPOSITOR_HAVE_MULTIMEDIA
+    if (muted_ || !decoder_ || !decoder_->info().hasAudio) return;
+    prepareSound();
+    output_->setMuted(false);
+    sound_->setPosition(qint64(std::llround(seconds * 1000)));
+    sound_->play();
+#else
+    Q_UNUSED(seconds)
+#endif
 }
 
 void MovieTimeline::updateBar()
@@ -172,13 +238,18 @@ void MovieTimeline::setMuted(bool muted)
     QSettings().setValue(QLatin1String(mutedKey), muted);
 #ifdef COMPOSITOR_HAVE_MULTIMEDIA
     if (output_) output_->setMuted(muted);
+    // Started muted, the soundtrack isn't running: it joins in where the picture is.
+    if (!muted && playing_ && !(sound_ && sound_->playbackState() == QMediaPlayer::PlayingState))
+        startSound(playStart_ + clock_.elapsed() / 1000.0);
 #endif
+    if (!muted) prepareSound();
     updateBar();
 }
 
 std::shared_ptr<MovieDecoder> MovieTimeline::source(QString *error)
 {
     const QString path = EditorSession::moviePath(link_);
+    if (!decoder_ && cuePath_ == path) takeCued(true);
     if (decoder_ && decoderPath_ == path) return decoder_;
     releaseSource();
     if (path.isEmpty() || !QFileInfo(path).isFile()) return nullptr;
@@ -193,8 +264,9 @@ void MovieTimeline::releaseSource()
 {
     decoder_.reset();
     decoderPath_.clear();
+    cuePath_.clear();
 #ifdef COMPOSITOR_HAVE_MULTIMEDIA
-    if (sound_) sound_->stop();
+    if (sound_) { sound_->stop(); sound_->setSource({}); }
 #endif
 }
 
@@ -207,7 +279,6 @@ void MovieTimeline::stop()
     stopPlayback();
     if (previewShown_ && preview_) preview_(layerId_, {});
     previewShown_ = false;
-    releaseSource();
     if (isVisible()) updateBar();
 }
 
@@ -225,6 +296,7 @@ void MovieTimeline::run(const Request &request)
     std::shared_ptr<MovieDecoder> decoder = source(&error);
     if (!decoder) {
         if (request.kind == Kind::Play) stopPlayback();
+        releaseSource();   // tried afresh next time: the disk it's on may be back
         fail(unavailable(request.kind == Kind::Play));
         requested_.reset();
         if (previewShown_ && preview_) preview_(layerId_, {});
@@ -310,8 +382,8 @@ void MovieTimeline::togglePlayback()
 void MovieTimeline::startPlayback()
 {
     QString error;
-    const std::shared_ptr<MovieDecoder> decoder = source(&error);
-    if (!decoder) { fail(unavailable(true)); return; }
+    // The cued decoder keeps a deleted file readable, but it's gone all the same: ask for it now, not at the next open.
+    if (!QFileInfo(EditorSession::moviePath(link_)).isFile() || !source(&error)) { releaseSource(); fail(unavailable(true)); return; }
     fail({});
     pending_.reset();
     // From the frame shown, or from the start when it's at the end.
@@ -319,24 +391,7 @@ void MovieTimeline::startPlayback()
     playStart_ = seconds >= link_.duration ? 0 : seconds;
     playing_ = true;
     clock_.start();
-#ifdef COMPOSITOR_HAVE_MULTIMEDIA
-    if (decoder->info().hasAudio) {
-        if (!sound_) {
-#ifdef COMPOSITOR_DEV_PLUGIN_DIR
-            QCoreApplication::addLibraryPath(QStringLiteral(COMPOSITOR_DEV_PLUGIN_DIR));
-#endif
-            sound_ = new QMediaPlayer(this);
-            output_ = new QAudioOutput(this);
-            sound_->setAudioOutput(output_);
-        }
-        output_->setMuted(muted_);
-        sound_->setSource(QUrl::fromLocalFile(decoderPath_));
-        // The picture is decoded here, so the player only gives the sound.
-        sound_->setActiveVideoTrack(-1);
-        sound_->setPosition(qint64(std::llround(playStart_ * 1000)));
-        sound_->play();
-    }
-#endif
+    startSound(playStart_);
     ticker_->start();
     tick();
 }
@@ -392,6 +447,7 @@ void MovieTimeline::relink(const QString &path)
 {
     if (!layer()) return;
     stop();
+    releaseSource();
     QString error;
     if (session_.relinkMovie(layerId_, path, &error)) {
         if (const Layer *l = layer()) link_ = *l->movie;

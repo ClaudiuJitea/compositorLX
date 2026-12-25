@@ -18,7 +18,11 @@ public:
         QUuid revision;
     };
 
-    explicit DocumentHistory(int entryLimit = 100, qsizetype retainedByteLimit = 256 * 1024 * 1024);
+    // An eighth of the computer's memory, 512 MB at least (mac fb8c7fb): one Blur stroke on a 20-megapixel photo keeps some
+    // 80 MB, so the 256 MB every step together was once allowed held only three.
+    [[nodiscard]] static qsizetype defaultByteLimit();
+    explicit DocumentHistory(int entryLimit = 100, qsizetype retainedByteLimit = defaultByteLimit());
+    [[nodiscard]] qsizetype byteLimit() const { return retainedByteLimit_; }
 
     [[nodiscard]] bool canUndo() const;
     [[nodiscard]] bool canRedo() const;
@@ -32,6 +36,8 @@ public:
     void markModified();
     void reset();
     void begin(const QString &name, const std::shared_ptr<Document> &document);
+    // What the edit in progress will be called: what was done last inside it, not what it began as.
+    void rename(const QString &name) { if (depth_ > 0) pendingName_ = name; }
     void end(const std::shared_ptr<Document> &document);
     [[nodiscard]] std::optional<Snapshot> undo();
     [[nodiscard]] std::optional<Snapshot> redo();

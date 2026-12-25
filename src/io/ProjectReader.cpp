@@ -5,6 +5,7 @@
 #include "io/HdrImage.h"
 #include "rendering/DeepImage.h"
 
+#include "core/ParallelWork.h"
 #include "core/DocumentLimits.h"
 
 #include <QDir>
@@ -129,8 +130,18 @@ QString checkedAssetPath(const QDir &root, const QString &fileName)
     return path;
 }
 
-QImage loadPng(const QDir &root, const QString &fileName, qint64 &pixelBudget, bool isMask)
+// A layer's image or mask decoded ahead of the loop that reads the layers, by file name.
+using DecodedAssets = QHash<QString, QImage>;
+
+QImage loadPng(const QDir &root, const QString &fileName, qint64 &pixelBudget, bool isMask, const DecodedAssets &decoded = {})
 {
+    if (const auto it = decoded.constFind(fileName); it != decoded.constEnd()) {
+        // Counted in the order the layers come, as if it were read now.
+        const qint64 pixels = qint64(it->width()) * it->height();
+        if (pixels > DocumentLimits::documentPixelBudget() - pixelBudget) invalid(QStringLiteral("image pixel limit exceeded"));
+        pixelBudget += pixels;
+        return *it;
+    }
     const QString path = checkedAssetPath(root, fileName);
     QImageReader reader(path, "PNG");
     // Qt refuses images over 256 MB by default (64 MP); the document budget is the limit that applies here.
@@ -156,6 +167,39 @@ QImage loadPng(const QDir &root, const QString &fileName, qint64 &pixelBudget, b
         return image.convertToFormat(QImage::Format_Grayscale8);
     }
     return DeepImage::canonical(image);
+}
+
+// The layers' images and masks, decoded several at once (mac ProjectStore.load): most of what opening a project spends. Only what
+// can be is made here; anything missing, damaged or over the budget is left out, for the loop over the layers to say so.
+DecodedAssets decodeAssets(const QDir &root, const QJsonArray &layers)
+{
+    struct Asset { QString name; bool mask; };
+    QVector<Asset> assets;
+    qint64 images = 0, masks = 0, largest = 0;
+    for (const QJsonValue &layer : layers)
+        for (const bool mask : {false, true}) {
+            const QString name = layer.toObject().value(mask ? QStringLiteral("maskFile") : QStringLiteral("imageFile")).toString();
+            if (name.isEmpty()) continue;
+            try {
+                // Only what the file says of itself, to add up the sizes before any pixels are decoded.
+                const bool exr = name.endsWith(QStringLiteral(".exr"), Qt::CaseInsensitive);
+                const QString path = checkedAssetPath(root, name);
+                const QSize size = exr ? QSize() : QImageReader(path, "PNG").size();
+                if (exr || size.width() < 1 || size.height() < 1 || size.width() > 30000 || size.height() > 30000) continue;
+                const qint64 pixels = qint64(size.width()) * size.height();
+                (mask ? masks : images) += pixels;
+                largest = std::max(largest, pixels);
+                assets.append({name, mask});
+            } catch (const ProjectError &) {}
+        }
+    if (assets.size() < 2 || std::max(images, masks) > DocumentLimits::documentPixelBudget()) return {};
+    const auto made = ParallelWork::map(assets, largest, [&](const Asset &asset) {
+        qint64 budget = 0;
+        try { return loadPng(root, asset.name, budget, asset.mask); } catch (const ProjectError &) { return QImage(); }
+    });
+    DecodedAssets decoded;
+    for (int i = 0; i < assets.size(); ++i) if (!made[size_t(i)].isNull()) decoded.insert(assets.at(i).name, made[size_t(i)]);
+    return decoded;
 }
 
 void validateHierarchy(const QVector<Layer> &layers)
@@ -264,6 +308,8 @@ void validateAdjustmentSettings(const QJsonObject &adj, int version)
         invalid(QStringLiteral("Sharpen layers require format version 19"));
     if ((*kind == AdjustmentKind::ReduceNoise || filterLayer.contains(QStringLiteral("reduceNoise"))) && version < 21)
         invalid(QStringLiteral("Reduce Noise layers require format version 21"));
+    if (filterLayer.contains(QStringLiteral("bloomThreshold")) && version < 25)
+        invalid(QStringLiteral("a Bloom / Glow threshold requires format version 25"));
 
     const double hue = number(adj, QStringLiteral("hue"), 0.0);
     const double saturation = number(adj, QStringLiteral("saturation"), 0.0);
@@ -622,6 +668,7 @@ Document ProjectReader::load(const QString &projectDirectory)
     if (!layerValue.isArray() || layerValue.toArray().size() > 10000) invalid(QStringLiteral("invalid layer list"));
     qint64 imagePixels = 0;
     qint64 maskPixels = 0;
+    const DecodedAssets decoded = decodeAssets(root, layerValue.toArray());
 
     for (const QJsonValue &value : layerValue.toArray()) {
         if (!value.isObject()) invalid(QStringLiteral("invalid layer record"));
@@ -681,7 +728,7 @@ Document ProjectReader::load(const QString &projectDirectory)
                 imagePixels+=qint64(layer.image.width())*layer.image.height();
                 if(imagePixels>DocumentLimits::documentPixelBudget()) invalid(QStringLiteral("image pixel limit exceeded"));
             } else {
-                layer.image = loadPng(root, layer.imageFile, imagePixels, false);
+                layer.image = loadPng(root, layer.imageFile, imagePixels, false, decoded);
                 if(DeepImage::isDeep(layer.image)&&document.formatVersion<12) invalid(QStringLiteral("16-bit images require format version 12 or later"));
             }
         }
@@ -694,7 +741,7 @@ Document ProjectReader::load(const QString &projectDirectory)
             if (layer.maskFile.compare(expectedId + QStringLiteral(".mask.png"), Qt::CaseInsensitive) != 0) {
                 invalid(QStringLiteral("unexpected layer mask filename"));
             }
-            layer.mask = loadPng(root, layer.maskFile, maskPixels, true);
+            layer.mask = loadPng(root, layer.maskFile, maskPixels, true, decoded);
         }
 
         layer.maskEnabled = boolean(object, QStringLiteral("maskEnabled"), true);

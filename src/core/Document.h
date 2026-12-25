@@ -345,6 +345,17 @@ struct LayerEffects {
             && (!innerGlow || innerGlow->isValid())
             && (!fill || fill->isValid());
     }
+    // The same effects over a picture `scale` times as large (mac LayerEffects.scaled(by:)).
+    [[nodiscard]] LayerEffects scaled(double scale) const {
+        LayerEffects result = *this;
+        const auto size = [scale](double value, double most) { return std::min(most, value * scale); };
+        if (result.stroke) result.stroke->size = size(result.stroke->size, 500);
+        if (result.outerGlow) result.outerGlow->size = size(result.outerGlow->size, 500);
+        if (result.innerGlow) result.innerGlow->size = size(result.innerGlow->size, 500);
+        if (result.shadow) { result.shadow->distance = size(result.shadow->distance, 5000); result.shadow->blur = size(result.shadow->blur, 500); }
+        if (result.innerShadow) { result.innerShadow->distance = size(result.innerShadow->distance, 5000); result.innerShadow->blur = size(result.innerShadow->blur, 500); }
+        return result;
+    }
     [[nodiscard]] bool contains(LayerEffectKind kind) const {
         switch (kind) {
         case LayerEffectKind::Stroke: return stroke.has_value();

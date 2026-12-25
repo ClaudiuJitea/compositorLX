@@ -5,6 +5,7 @@
 #include "ui/CanvasWidget.h"
 #include "ui/ColorPickerDialog.h"
 #include "ui/MainWindow.h"
+#include "ui/SegmentedControl.h"
 
 #include <QAction>
 #include <QApplication>
@@ -165,7 +166,7 @@ private slots:
         QSettings().remove(QLatin1String(UpdateCheck::lastCheckedKey));
         MainWindow window;
         window.show();
-        const bool seen = withDialog(window, [&] { window.showSettings(2); }, [](QDialog &dialog) {
+        const bool seen = withDialog(window, [&] { window.showSettings(3); }, [](QDialog &dialog) {
             auto *last = dialog.findChild<QLabel *>(QStringLiteral("settingsLastChecked"));
             QVERIFY(last);
             QCOMPARE(last->text(), QStringLiteral("Last checked  Never"));
@@ -203,34 +204,39 @@ private slots:
         };
         addFilterLayer(QStringLiteral("RGB Split"), [canvas](QDialog &dialog) {
             QVERIFY(!canvas->filterPoint());   // along an angle, nothing to place
-            auto *radial = dialog.findChild<QCheckBox *>(QStringLiteral("rgbSplitRadial"));
-            QVERIFY(radial);
-            radial->setChecked(true);
+            // Shape is a segmented control, and the center has no fields: it is placed on the canvas (mac FilterSheet).
+            auto *shape = dialog.findChild<SegmentedControl *>(QStringLiteral("rgbSplitRadial"));
+            QVERIFY(shape);
+            QVERIFY(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("rgbSplitAngle"))->isVisibleTo(&dialog));
+            shape->setCurrentIndex(1);
+            QVERIFY(!dialog.findChild<QDoubleSpinBox *>(QStringLiteral("rgbSplitAngle"))->isVisibleTo(&dialog));
             QVERIFY(canvas->filterPoint());
             QCOMPARE(*canvas->filterPoint(), QPointF(100, 60));   // the layer's center
             emit canvas->filterPointMoved(QPointF(30, 40));
-            QCOMPARE(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("rgbSplitCenterX"))->value(), 30.0);
-            QCOMPARE(dialog.findChild<QDoubleSpinBox *>(QStringLiteral("rgbSplitCenterY"))->value(), 40.0);
             QCOMPARE(*canvas->filterPoint(), QPointF(30, 40));
-            dialog.findChild<QDoubleSpinBox *>(QStringLiteral("rgbSplitCenterX"))->setValue(50);
-            QCOMPARE(*canvas->filterPoint(), QPointF(50, 40));
-            radial->setChecked(false);
+            shape->setCurrentIndex(0);
             QVERIFY(!canvas->filterPoint());
+            shape->setCurrentIndex(1);
+            QCOMPARE(*canvas->filterPoint(), QPointF(30, 40));
+            shape->setCurrentIndex(0);
         });
         QVERIFY(!canvas->filterPoint());
-        addFilterLayer(QStringLiteral("Progressive Blur"), [canvas](QDialog &dialog) {
+        addFilterLayer(QStringLiteral("Progressive Blur"), [canvas, &window](QDialog &) {
             QVERIFY(canvas->probeOverlay);
-            const auto value = [&](const char *name) { return dialog.findChild<QDoubleSpinBox *>(QLatin1String(name))->value(); };
+            const auto point = [&](const char *name) {
+                const auto p = window.session().activeLayer()->adjustment.value(QStringLiteral("filterLayerSettings")).toObject().value(QLatin1String(name)).toArray();
+                return QPointF(p[0].toDouble(), p[1].toDouble());
+            };
             // A press away from both ends starts a new line, sharp there; the drag places its blurred end.
             emit canvas->probePressed(QPointF(20, 10));
             emit canvas->probeMoved(QPointF(150, 100), true);
-            QCOMPARE(value("progressiveStartX"), 20.0); QCOMPARE(value("progressiveStartY"), 10.0);
-            QCOMPARE(value("progressiveEndX"), 150.0); QCOMPARE(value("progressiveEndY"), 100.0);
+            QCOMPARE(point("progressiveStart"), QPointF(20, 10));
+            QCOMPARE(point("progressiveEnd"), QPointF(150, 100));
             // Grabbing near the sharp end moves only it.
             emit canvas->probePressed(QPointF(21, 11));
             emit canvas->probeMoved(QPointF(60, 5), true);
-            QCOMPARE(value("progressiveStartX"), 60.0); QCOMPARE(value("progressiveStartY"), 5.0);
-            QCOMPARE(value("progressiveEndX"), 150.0);
+            QCOMPARE(point("progressiveStart"), QPointF(60, 5));
+            QCOMPARE(point("progressiveEnd"), QPointF(150, 100));
         });
         QVERIFY(!canvas->probeOverlay);
     }

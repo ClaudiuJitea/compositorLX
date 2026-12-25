@@ -1,4 +1,5 @@
 #include "ui/PanelUndo.h"
+#include "ui/SegmentedControl.h"
 
 #include <QAbstractButton>
 #include <QAbstractSlider>
@@ -33,7 +34,7 @@ std::optional<int> currentPress()
 bool isSetting(QWidget *widget)
 {
     if (widget->objectName() == QLatin1String("filterPreview")) return false;
-    if (qobject_cast<QAbstractSpinBox *>(widget) || qobject_cast<QAbstractSlider *>(widget) || qobject_cast<QComboBox *>(widget)) return true;
+    if (qobject_cast<SegmentedControl *>(widget) || qobject_cast<QAbstractSpinBox *>(widget) || qobject_cast<QAbstractSlider *>(widget) || qobject_cast<QComboBox *>(widget)) return true;
     return qobject_cast<QCheckBox *>(widget) || qobject_cast<QRadioButton *>(widget);
 }
 } // namespace
@@ -52,14 +53,28 @@ PanelUndo::PanelUndo(QDialog &dialog) : QObject(&dialog), dialog_(dialog)
         else if (auto *box = qobject_cast<QDoubleSpinBox *>(widget)) connect(box, &QDoubleSpinBox::valueChanged, this, &PanelUndo::changed);
         else if (auto *slider = qobject_cast<QAbstractSlider *>(widget)) connect(slider, &QAbstractSlider::valueChanged, this, &PanelUndo::changed);
         else if (auto *combo = qobject_cast<QComboBox *>(widget)) connect(combo, &QComboBox::currentIndexChanged, this, &PanelUndo::changed);
+        else if (auto *segments = qobject_cast<SegmentedControl *>(widget)) connect(segments, &SegmentedControl::currentIndexChanged, this, &PanelUndo::changed);
         else if (auto *button = qobject_cast<QAbstractButton *>(widget)) connect(button, &QAbstractButton::toggled, this, &PanelUndo::changed);
     }
     current_ = capture();
     qApp->installEventFilter(this);
 }
 
+PanelUndo *PanelUndo::attach(QDialog &dialog, std::function<QVariant()> capture, std::function<void(const QVariant &)> restore)
+{
+    return new PanelUndo(dialog, std::move(capture), std::move(restore));
+}
+
+PanelUndo::PanelUndo(QDialog &dialog, std::function<QVariant()> capture, std::function<void(const QVariant &)> restore)
+    : QObject(&dialog), dialog_(dialog), captures_(std::move(capture)), restores_(std::move(restore))
+{
+    current_ = PanelUndo::capture();
+    qApp->installEventFilter(this);
+}
+
 PanelUndo::Snapshot PanelUndo::capture() const
 {
+    if (captures_) return {captures_()};
     Snapshot snapshot;
     snapshot.reserve(fields_.size());
     for (const QPointer<QWidget> &field : fields_) {
@@ -68,6 +83,7 @@ PanelUndo::Snapshot PanelUndo::capture() const
         else if (auto *box = qobject_cast<QDoubleSpinBox *>(field)) snapshot.push_back(box->value());
         else if (auto *slider = qobject_cast<QAbstractSlider *>(field)) snapshot.push_back(slider->value());
         else if (auto *combo = qobject_cast<QComboBox *>(field)) snapshot.push_back(combo->currentIndex());
+        else if (auto *segments = qobject_cast<SegmentedControl *>(field)) snapshot.push_back(segments->currentIndex());
         else if (auto *button = qobject_cast<QAbstractButton *>(field)) snapshot.push_back(button->isChecked());
         else snapshot.push_back({});
     }
@@ -77,6 +93,7 @@ PanelUndo::Snapshot PanelUndo::capture() const
 void PanelUndo::restore(const Snapshot &snapshot)
 {
     restoring_ = true;
+    if (restores_ && !snapshot.isEmpty()) restores_(snapshot.first());
     // Sliders first: a field beside one is what the settings hold, and a slider's steps can be coarser than it.
     for (int pass = 0; pass < 2; ++pass)
         for (int i = 0; i < fields_.size() && i < snapshot.size(); ++i) {
@@ -86,6 +103,7 @@ void PanelUndo::restore(const Snapshot &snapshot)
             else if (auto *box = qobject_cast<QDoubleSpinBox *>(field)) box->setValue(snapshot[i].toDouble());
             else if (auto *slider = qobject_cast<QAbstractSlider *>(field)) slider->setValue(snapshot[i].toInt());
             else if (auto *combo = qobject_cast<QComboBox *>(field)) combo->setCurrentIndex(snapshot[i].toInt());
+            else if (auto *segments = qobject_cast<SegmentedControl *>(field)) segments->setCurrentIndex(snapshot[i].toInt());
             else if (auto *button = qobject_cast<QAbstractButton *>(field)) button->setChecked(snapshot[i].toBool());
         }
     restoring_ = false;

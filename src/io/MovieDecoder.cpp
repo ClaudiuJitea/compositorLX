@@ -106,6 +106,7 @@ struct MovieDecoder::Private {
     AVPacket *packet = nullptr;
     AVFrame *decoded = nullptr;
     AVFrame *held = nullptr;   // the last frame decoded, for a later request at or after it
+    AVFrame *current = nullptr;   // reading in order: the frame moved to, while `held` is the one after it
     SwsContext *sws = nullptr;
     int streamIndex = -1;
     int64_t start = 0, end = 0;   // the track's time range, in its time base
@@ -115,6 +116,7 @@ struct MovieDecoder::Private {
     ~Private()
     {
         sws_freeContext(sws);
+        av_frame_free(&current);
         av_frame_free(&held);
         av_frame_free(&decoded);
         av_packet_free(&packet);
@@ -238,8 +240,8 @@ std::unique_ptr<MovieDecoder> MovieDecoder::open(const QString &path, QString *e
     d.codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
     status = avcodec_open2(d.codec, codec, nullptr);
     if (status < 0) return fail(QObject::tr("The movie's video could not be decoded (%1).").arg(averror(status)));
-    d.packet = av_packet_alloc(); d.decoded = av_frame_alloc(); d.held = av_frame_alloc();
-    if (!d.packet || !d.decoded || !d.held) return fail(QObject::tr("Not enough memory to read the movie."));
+    d.packet = av_packet_alloc(); d.decoded = av_frame_alloc(); d.held = av_frame_alloc(); d.current = av_frame_alloc();
+    if (!d.packet || !d.decoded || !d.held || !d.current) return fail(QObject::tr("Not enough memory to read the movie."));
 
     // The track's time range (mac: the video track's timeRange): its own start and duration, else the container's.
     const double base = av_q2d(d.stream->time_base);
@@ -308,6 +310,43 @@ QImage MovieDecoder::frame(double seconds, QString *error, QSize maximum)
     if (shown.isNull() && error) *error = QObject::tr("The movie frame could not be converted.");
     return shown;
 }
+
+double MovieDecoder::startTime() const { return double(d_->start) * av_q2d(d_->stream->time_base); }
+
+void MovieDecoder::startReading()
+{
+    d_->seek(d_->start);
+    av_frame_unref(d_->current);
+    readError_.clear();
+}
+
+std::optional<double> MovieDecoder::nextTime()
+{
+    Private &d = *d_;
+    while (!d.heldValid && readError_.isEmpty()) {
+        int status = 0;
+        if (!d.next(&status)) {
+            if (status < 0) readError_ = QObject::tr("The movie frame could not be decoded (%1).").arg(averror(status));
+            return std::nullopt;
+        }
+        // Past the end of the track, as an edit made it, nothing more is shown.
+        if (d.timestamp(d.decoded) >= d.end) { av_frame_unref(d.decoded); return std::nullopt; }
+        av_frame_unref(d.held); av_frame_move_ref(d.held, d.decoded); d.heldValid = true;
+    }
+    if (!d.heldValid) return std::nullopt;
+    return std::max(0.0, d.seconds(d.timestamp(d.held)));
+}
+
+bool MovieDecoder::readNext()
+{
+    if (!nextTime()) return false;
+    Private &d = *d_;
+    lastFrameTime_ = d.seconds(d.timestamp(d.held));
+    av_frame_unref(d.current); av_frame_move_ref(d.current, d.held); d.heldValid = false;
+    return true;
+}
+
+QImage MovieDecoder::currentImage() { return d_->current->width > 0 ? d_->convert(d_->current, {}) : QImage(); }
 
 // HDR (BT.2100 PQ or HLG) to SDR sRGB, as macOS shows an HDR movie's frames in an SDR document: to linear light, into
 // BT.709's primaries, reference white (203 nits) at 1, highlights rolled off smoothly above it (a Reinhard shoulder),

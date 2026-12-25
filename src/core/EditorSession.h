@@ -4,6 +4,8 @@
 #include "rendering/FilterLayers.h"
 #include "rendering/RimLight.h"
 #include "rendering/VolumetricLight.h"
+#include "rendering/Pixelate.h"
+#include "rendering/RetroPrint.h"
 #include "rendering/Scanlines.h"
 #include "rendering/ProgressiveBlur.h"
 
@@ -12,7 +14,9 @@
 #include "core/DocumentHistory.h"
 #include <QHash>
 #include "core/ImageTrim.h"
+#include "core/PerspectiveCrop.h"
 #include "rendering/RasterOperations.h"
+#include "rendering/WarpMesh.h"
 #include "rendering/SubjectRemoval.h"
 #include "core/ToolDefaults.h"
 #include "core/LayerAlign.h"
@@ -320,6 +324,12 @@ public:
     // Off-thread filter previews run a filter on a copy of the document; the result is adopted here as if it had
     // been run in this session (the layer and, inside an edit, the filter Last Filter repeats).
     [[nodiscard]] std::function<bool(EditorSession &)> lastFilterAction() const { return lastFilter_; }
+    // Such a preview runs on a copy of the layer no larger than 2048 pixels a side (mac FilterEdit.previewSource): how many of
+    // its pixels there are to one of the layer's, which lengths in layer pixels (a radius, a distance) are taken at. 1 in any
+    // session that isn't a preview's.
+    void setFilterScale(double scale) { filterScale_ = std::isfinite(scale) && scale > 0 ? std::min(scale, 1.0) : 1.0; }
+    // An edit is open (a panel shows its preview on the document): not a moment to save the document.
+    [[nodiscard]] bool isEditing() const { return editDepth_ > 0; }
     void adoptPreviewedLayer(const QUuid &id, const Layer &layer, const std::function<bool(EditorSession &)> &filter)
     {
         rollbackLayer(id, layer);
@@ -333,12 +343,20 @@ public:
     bool applyBlackWhite(const float *weights, bool tint, double tintHue, double tintSaturation);
     bool applyColorBalance(const float *shadows, const float *midtones, const float *highlights, bool preserveLuminosity);
     bool applyVignette(double amount, const QColor &color, double midpoint = 50.0, double roundness = 100.0, double feather = 60.0, double highlights = 25.0);
-    bool applyBloomGlow(double amount, double radius);
+    // `threshold` (0-100): only what is brighter casts a glow (mac 5a76799).
+    bool applyBloomGlow(double amount, double radius, double threshold = 0);
+    // Filter › Pixelate and Retro Print (mac c3b8e51, 94f2194): one undo step each, Last Filter repeats them. `size` is a
+    // block's side in canvas pixels.
+    bool applyPixelate(double size);
+    bool applyRetroPrint(const RetroPrintSettings &settings, quint32 seed);
     bool applyDither(const DitherSettings &settings);
     bool applyTonalContrast(double amount, double radius, double shadows = 40.0, double midtones = 60.0, double highlights = 30.0);
     bool applyCameraRaw(const CameraRawSettings &settings);
     bool applyCameraRaw(const QUuid &id, const CameraRawSettings &settings);
-    bool contentAwareFill();
+    [[nodiscard]] bool canContentAwareFill() const;
+    // Fills the selection from the rest of the active layer. `exclusions` are boxes not to copy from, in the unit square of
+    // the layer grown over the selection, which `grid` asks for instead of filling. `noSource`: there was nothing to copy.
+    bool contentAwareFill(quint32 seed = 0, const QVector<QRectF> &exclusions = {}, bool *noSource = nullptr, QImage *grid = nullptr);
 
     // `preview`: refined on a copy at most 1400 pixels long, as the macOS panel's preview is; the commit is full size.
     bool removeBackground(const SubjectRemovalSettings &settings = {}, const QImage &preparedMask = {}, QString *error = nullptr,
@@ -440,6 +458,8 @@ public:
     bool resizeCanvas(const QSize &size, int anchor = 4, const std::optional<QColor> &extension = std::nullopt);
     bool resizeImage(const QSize &size, double resolution, Sampling sampling = Sampling::HighQuality);
     bool crop(const QRect &documentRect);
+    // Crop with Perspective: what lies inside the corners, taken upright (mac commitPerspectiveCrop).
+    bool perspectiveCrop(const PerspectiveCrop::Corners &corners, QString *error = nullptr);
     bool trim(const TrimOptions &options = TrimOptions());
     [[nodiscard]] std::optional<QRect> selectionBounds() const;
     bool flipLayers(bool horizontally);
@@ -464,6 +484,12 @@ public:
     [[nodiscard]] const QSet<QUuid> &selectedLayerIds() const { return selectedLayerIds_; }
     [[nodiscard]] QRectF selectedLayersBounds() const;
     bool transformSelectedLayers(const QRectF &bounds, double rotationDegrees = 0);
+    // The Move bar's Warp: bends the active picture layer over a mesh, in one undo step. False if it can't be warped, or
+    // would come out too large.
+    [[nodiscard]] bool canWarpLayer() const;
+    bool warpActiveLayer(const WarpMesh &mesh);
+    // The same into `layer`; with `limit`, a preview no longer than that on its long side.
+    bool warpLayerInto(Layer &layer, const WarpMesh &mesh, int limit = 0) const;
     bool distortSelectedLayers(const std::array<QPointF, 4> &corners, bool maskOnly = false);
     // The distortion distortSelectedLayers would make, written into target (a copy of the document) instead: for the
     // canvas to show it live while the corners are dragged. Returns how many layers changed (0: not a usable shape).
@@ -666,6 +692,7 @@ private:
     QSize gifCanvasBefore_;
     QString lastFilterName_;
     int editDepth_ = 0;
+    double filterScale_ = 1;
     QUuid editRevision_;
     std::function<bool(EditorSession &)> lastFilter_, pendingFilter_;
     // Whatever an edit just put into the document (a mask, a blend mode, an adjustment...) may need a newer project
